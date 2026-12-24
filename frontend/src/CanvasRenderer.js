@@ -1,5 +1,6 @@
 import { CHUNK } from "./useGameState.js";
 import { drawSprite } from "./sprites/index.js";
+import { CELL_SIZE, drawCell, drawNumber } from "./cellArt.js";
 import { CELL_REVEALED, CELL_MINE, cellAdjacency } from "./cellStore.js";
 
 // Effective px/cell thresholds for LOD switching
@@ -17,8 +18,11 @@ const CELL_STAMP_CACHE_CAP = 100;
 // draw a stale raster or the blank placeholder and finish on later frames.
 const RASTER_BUDGET_MS = 6;
 
+// Stands in for BoardRenderer where WebGL is missing.
 export class CanvasRenderer {
-  constructor() {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
     this.canvasSizeRef = { w: 0, h: 0, dpr: 1 };
     // bucket -> ("cx,cy" -> { canvas, version })
     this.chunkCaches = new Map(RASTER_BUCKETS.map((b) => [b, new Map()]));
@@ -48,13 +52,13 @@ export class CanvasRenderer {
     return c;
   }
 
-  _numberGlyph(size, n, getNumberColor) {
+  _numberGlyph(size, n) {
     return this._stamp(`num,${size},${n}`, size, size, (ctx) =>
-      this.drawNumber(ctx, 0, 0, size, n, getNumberColor)
+      drawNumber(ctx, 0, 0, size, n)
     );
   }
 
-  _cellStamp(cellSize, effectiveSize, packed, isFlagged, getNumberColor) {
+  _cellStamp(cellSize, effectiveSize, packed, isFlagged) {
     const isRevealed = (packed & CELL_REVEALED) !== 0 && !isFlagged;
     const adj = isRevealed ? cellAdjacency(packed) : 0;
     const kind = isRevealed ? `r${packed & CELL_MINE ? "m" : adj}` : "u";
@@ -67,132 +71,14 @@ export class CanvasRenderer {
       const stampCtx = stamp.getContext("2d");
       const scale = effectiveSize / cellSize;
       stampCtx.setTransform(scale, 0, 0, scale, 0, 0);
-      this.draw3DCell(stampCtx, 0, 0, cellSize, isRevealed);
+      drawCell(stampCtx, 0, 0, cellSize, isRevealed);
       if (isRevealed && !(packed & CELL_MINE) && adj > 0) {
-        this.drawNumber(stampCtx, 0, 0, cellSize, adj, getNumberColor);
+        drawNumber(stampCtx, 0, 0, cellSize, adj);
       }
       this.cellStampCache.set(key, stamp);
       this._evictIfNeeded(this.cellStampCache, CELL_STAMP_CACHE_CAP);
     }
     return stamp;
-  }
-
-  // 3D Cell Drawing Functions
-  draw3DCell(ctx, x, y, size, isRevealed) {
-    const borderWidth = Math.max(1, size * 0.08);
-    const innerBorderWidth = Math.max(0.5, size * 0.04);
-
-    if (isRevealed) {
-      // Revealed cell - flat appearance
-      ctx.fillStyle = "#e0e0e0";
-      ctx.fillRect(x, y, size, size);
-
-      // Subtle inset border
-      ctx.fillStyle = "rgba(0, 0, 0, 0.15)";
-      ctx.fillRect(x, y, size, borderWidth);
-      ctx.fillRect(x, y, borderWidth, size);
-
-      ctx.fillStyle = "rgba(255, 255, 255, 0.3)";
-      ctx.fillRect(
-        x + size - borderWidth,
-        y + borderWidth,
-        borderWidth,
-        size - borderWidth
-      );
-      ctx.fillRect(
-        x + borderWidth,
-        y + size - borderWidth,
-        size - borderWidth,
-        borderWidth
-      );
-    } else {
-      // Unrevealed cell - raised 3D appearance
-      ctx.fillStyle = "#c0c0c0";
-      ctx.fillRect(
-        x + borderWidth,
-        y + borderWidth,
-        size - 2 * borderWidth,
-        size - 2 * borderWidth
-      );
-
-      // Top and left highlights
-      ctx.fillStyle = "#d4d4d4";
-      ctx.fillRect(x, y, size, borderWidth);
-      ctx.fillRect(x, y, borderWidth, size);
-
-      ctx.fillStyle = "rgba(212, 212, 212, 0.6)";
-      ctx.fillRect(
-        x + borderWidth,
-        y + borderWidth,
-        size - 2 * borderWidth,
-        innerBorderWidth
-      );
-      ctx.fillRect(
-        x + borderWidth,
-        y + borderWidth,
-        innerBorderWidth,
-        size - 2 * borderWidth
-      );
-
-      // Bottom and right shadows
-      ctx.fillStyle = "#808080";
-      ctx.fillRect(
-        x + borderWidth,
-        y + size - borderWidth,
-        size - borderWidth,
-        borderWidth
-      );
-      ctx.fillRect(
-        x + size - borderWidth,
-        y + borderWidth,
-        borderWidth,
-        size - borderWidth
-      );
-
-      ctx.fillStyle = "rgba(128, 128, 128, 0.6)";
-      const innerShadowOffset = borderWidth + innerBorderWidth;
-      ctx.fillRect(
-        x + innerShadowOffset,
-        y + size - innerShadowOffset,
-        size - 2 * innerShadowOffset,
-        innerBorderWidth
-      );
-      ctx.fillRect(
-        x + size - innerShadowOffset,
-        y + innerShadowOffset,
-        innerBorderWidth,
-        size - 2 * innerShadowOffset
-      );
-
-      // Corner highlights/shadows
-      ctx.fillStyle = "#d4d4d4";
-      ctx.fillRect(x, y, borderWidth, borderWidth);
-
-      ctx.fillStyle = "#606060";
-      ctx.fillRect(
-        x + size - borderWidth,
-        y + size - borderWidth,
-        borderWidth,
-        borderWidth
-      );
-    }
-  }
-
-  drawNumber(ctx, x, y, size, number, getNumberColor) {
-    const fontSize = Math.max(8, size * 0.5);
-    ctx.font = `bold ${fontSize}px monospace`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillStyle = getNumberColor(number);
-
-    // Add subtle shadow
-    ctx.shadowColor = "rgba(0, 0, 0, 0.2)";
-    ctx.shadowBlur = 1;
-    ctx.shadowOffsetX = 0.5;
-    ctx.shadowOffsetY = 0.5;
-
-    ctx.fillText(number.toString(), x + size / 2, y + size / 2 + 1.5);
-    ctx.shadowColor = "transparent";
   }
 
   // Simple LRU touch and evict helpers
@@ -213,7 +99,7 @@ export class CanvasRenderer {
   // texture resamples differently every frame while zooming, which reads as
   // crawling in undiscovered areas. Bevels are a LOD0 luxury.
   _rasterizeChunk(cx, cy, refs, size) {
-    const { revealedCellsRef, flaggedCellsRef, getNumberColor } = refs;
+    const { revealedCells, flaggedCells } = refs;
     const off = this._makeCanvas(CHUNK * size, CHUNK * size);
     const ctx = off.getContext("2d");
     ctx.imageSmoothingEnabled = false;
@@ -221,8 +107,8 @@ export class CanvasRenderer {
     ctx.fillStyle = "#c0c0c0";
     ctx.fillRect(0, 0, off.width, off.height);
 
-    const st = revealedCellsRef.current.chunk(`${cx},${cy}`);
-    const flags = flaggedCellsRef.current.chunk(`${cx},${cy}`);
+    const st = revealedCells.chunk(`${cx},${cy}`);
+    const flags = flaggedCells.chunk(`${cx},${cy}`);
     for (let ly = 0; ly < CHUNK; ly++) {
       for (let lx = 0; lx < CHUNK; lx++) {
         const cell = ly * CHUNK + lx;
@@ -244,7 +130,7 @@ export class CanvasRenderer {
         if (packed & CELL_MINE) {
           this.drawSprite(ctx, "mine", dx, dy, size, size);
         } else if (adj > 0) {
-          ctx.drawImage(this._numberGlyph(size, adj, getNumberColor), dx, dy);
+          ctx.drawImage(this._numberGlyph(size, adj), dx, dy);
         }
       }
     }
@@ -268,18 +154,11 @@ export class CanvasRenderer {
     cellSize,
     effectiveSize,
     packed,
-    isFlagged,
-    getNumberColor
+    isFlagged
   ) {
     const isRevealed = (packed & CELL_REVEALED) !== 0 && !isFlagged;
     ctx.drawImage(
-      this._cellStamp(
-        cellSize,
-        effectiveSize,
-        packed,
-        isFlagged,
-        getNumberColor
-      ),
+      this._cellStamp(cellSize, effectiveSize, packed, isFlagged),
       screenX,
       screenY,
       cellSize,
@@ -293,30 +172,20 @@ export class CanvasRenderer {
   }
 
   // Main Canvas Rendering
+  // Returns whether another frame is needed.
   render({
-    canvasRef,
-    containerRef,
-    viewRef,
-    zoom,
-    CELL_SIZE,
-    revealedCellsRef,
-    flaggedCellsRef,
-    chunkVersionRef,
-    worldToChunk,
-    getNumberColor,
-    flagID,
-    activePlayersRef,
-    requestRerender,
+    camera,
+    width,
+    height,
+    pixelRatio: dpr,
+    revealedCells,
+    flaggedCells,
+    chunkVersions,
+    players,
   }) {
-    const canvas = canvasRef.current;
-    const container = containerRef.current;
-    if (!canvas || !container) return;
-
-    const ctx = canvas.getContext("2d");
+    const { canvas, ctx } = this;
+    const { zoom } = camera;
     ctx.imageSmoothingEnabled = false;
-    const width = container.clientWidth;
-    const height = container.clientHeight;
-    const dpr = window.devicePixelRatio || 1;
 
     // Only resize canvas when necessary
     if (
@@ -353,12 +222,10 @@ export class CanvasRenderer {
     ctx.fillRect(0, 0, width / zoom, height / zoom);
 
     // Calculate visible world coordinates
-    const startWorldX = Math.floor(viewRef.current.x / CELL_SIZE);
-    const startWorldY = Math.floor(viewRef.current.y / CELL_SIZE);
-    const endWorldX = Math.ceil((viewRef.current.x + width / zoom) / CELL_SIZE);
-    const endWorldY = Math.ceil(
-      (viewRef.current.y + height / zoom) / CELL_SIZE
-    );
+    const startWorldX = Math.floor(camera.x / CELL_SIZE);
+    const startWorldY = Math.floor(camera.y / CELL_SIZE);
+    const endWorldX = Math.ceil((camera.x + width / zoom) / CELL_SIZE);
+    const endWorldY = Math.ceil((camera.y + height / zoom) / CELL_SIZE);
 
     // At close zoom (LOD 0), draw per-cell with beveled tiles and high detail
     if (LOD === 0) {
@@ -368,15 +235,18 @@ export class CanvasRenderer {
       let curFlags = null;
       for (let worldY = startWorldY; worldY <= endWorldY; worldY++) {
         for (let worldX = startWorldX; worldX <= endWorldX; worldX++) {
-          const screenX = worldX * CELL_SIZE - viewRef.current.x;
-          const screenY = worldY * CELL_SIZE - viewRef.current.y;
+          const screenX = worldX * CELL_SIZE - camera.x;
+          const screenY = worldY * CELL_SIZE - camera.y;
 
-          const { chunkX, chunkY, cell } = worldToChunk(worldX, worldY);
+          const chunkX = Math.floor(worldX / CHUNK);
+          const chunkY = Math.floor(worldY / CHUNK);
+          const cell =
+            (worldY - chunkY * CHUNK) * CHUNK + worldX - chunkX * CHUNK;
           if (chunkX !== curCx || chunkY !== curCy) {
             curCx = chunkX;
             curCy = chunkY;
-            curSt = revealedCellsRef.current.chunk(`${chunkX},${chunkY}`);
-            curFlags = flaggedCellsRef.current.chunk(`${chunkX},${chunkY}`);
+            curSt = revealedCells.chunk(`${chunkX},${chunkY}`);
+            curFlags = flaggedCells.chunk(`${chunkX},${chunkY}`);
           }
           const packed = curSt ? curSt[cell] : 0;
 
@@ -390,8 +260,7 @@ export class CanvasRenderer {
             CELL_SIZE,
             Math.max(1, Math.round(effPx)),
             packed,
-            isFlagged,
-            getNumberColor
+            isFlagged
           );
 
           if (isFlagged) {
@@ -407,35 +276,19 @@ export class CanvasRenderer {
         }
       }
 
-      // Draw player icons at LOD 0
-      if (activePlayersRef?.current) {
-        ctx.save();
-        ctx.globalAlpha = 0.5;
-        const iconSize = CELL_SIZE;
-        const offset = 0;
-        const smoothing = 0.15;
-
-        for (const [, player] of activePlayersRef.current) {
-          player.x += (player.targetX - player.x) * smoothing;
-          player.y += (player.targetY - player.y) * smoothing;
-
-          // Check if player is within viewport
-          if (
-            player.x < startWorldX - 1 ||
-            player.x > endWorldX + 1 ||
-            player.y < startWorldY - 1 ||
-            player.y > endWorldY + 1
-          ) {
-            continue;
-          }
-          const px = player.x * CELL_SIZE - viewRef.current.x + offset;
-          const py = player.y * CELL_SIZE - viewRef.current.y + offset;
-
-          this.drawSprite(ctx, player.flagId || 0, px, py, iconSize, iconSize);
-        }
-        ctx.restore();
+      ctx.globalAlpha = 0.5;
+      for (const player of players.values()) {
+        this.drawSprite(
+          ctx,
+          player.flagId || 0,
+          player.x * CELL_SIZE - camera.x,
+          player.y * CELL_SIZE - camera.y,
+          CELL_SIZE,
+          CELL_SIZE
+        );
       }
-      return;
+      ctx.globalAlpha = 1;
+      return false;
     }
 
     // Render by chunks using cache
@@ -444,7 +297,7 @@ export class CanvasRenderer {
     const endCX = Math.floor((endWorldX - 1) / CHUNK);
     const endCY = Math.floor((endWorldY - 1) / CHUNK);
 
-    const refs = { revealedCellsRef, flaggedCellsRef, getNumberColor };
+    const refs = { revealedCells, flaggedCells };
 
     // Smallest raster resolution that never upscales at the current zoom.
     let bucket = RASTER_BUCKETS[RASTER_BUCKETS.length - 1];
@@ -461,7 +314,7 @@ export class CanvasRenderer {
     let neededInView = 0;
     for (let cy = startCY; cy <= endCY; cy++) {
       for (let cx = startCX; cx <= endCX; cx++) {
-        if ((chunkVersionRef?.current.get(`${cx},${cy}`) || 0) > 0) {
+        if ((chunkVersions.get(`${cx},${cy}`) || 0) > 0) {
           neededInView++;
         }
       }
@@ -480,7 +333,7 @@ export class CanvasRenderer {
     for (let cy = startCY; cy <= endCY; cy++) {
       for (let cx = startCX; cx <= endCX; cx++) {
         const key = `${cx},${cy}`;
-        const version = chunkVersionRef?.current.get(key) || 0;
+        const version = chunkVersions.get(key) || 0;
 
         // Untouched chunks are exactly the background fill; skip.
         if (version === 0) continue;
@@ -504,10 +357,10 @@ export class CanvasRenderer {
         if (!entry) continue;
 
         const chunkScreenX = snapToDevicePixel(
-          cx * CHUNK * CELL_SIZE - viewRef.current.x
+          cx * CHUNK * CELL_SIZE - camera.x
         );
         const chunkScreenY = snapToDevicePixel(
-          cy * CHUNK * CELL_SIZE - viewRef.current.y
+          cy * CHUNK * CELL_SIZE - camera.y
         );
         ctx.drawImage(
           entry.canvas,
@@ -523,8 +376,6 @@ export class CanvasRenderer {
       }
     }
 
-    if (rerenderNeeded && typeof requestRerender === "function") {
-      requestRerender();
-    }
+    return rerenderNeeded;
   }
 }

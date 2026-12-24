@@ -24,9 +24,10 @@ function createCanvas() {
 // WebSocket. `coveredFrom` is the revision since which a tile gets patches; a
 // tile older than that may have missed some and is fetched again.
 export class OverviewTiles {
-  constructor(palette, subscribe) {
+  constructor(palette, subscribe, maxTiles = MAX_TILES) {
     this.palette = palette; // palette index -> RGBA
     this.subscribe = subscribe;
+    this.maxTiles = maxTiles;
     this.onChange = null;
     this.tiles = new Map(); // least recently planned first
     this.wanted = [];
@@ -99,7 +100,7 @@ export class OverviewTiles {
     for (const tile of this.tiles.values()) {
       if (wanted.has(tile)) continue;
       tile.abort?.abort();
-      if (!tile.loadedAt || this.tiles.size > MAX_TILES) this.drop(tile);
+      if (!tile.loadedAt || this.tiles.size > this.maxTiles) this.drop(tile);
     }
     // Subscribe before fetching, so that no change falls in between.
     const subscribe = this.live.length || plan.live.length;

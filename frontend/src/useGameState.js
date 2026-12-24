@@ -13,6 +13,7 @@ import {
   ADJ_UNKNOWN,
   evictFarKeys,
 } from "./cellStore.js";
+import { applyReveals, buildMineMap } from "./mines.js";
 import { OverviewTiles } from "./overviewTiles.js";
 
 const log = __DEV__ ? console.log.bind(console) : () => {};
@@ -32,6 +33,7 @@ const normalizeChunkId = (cid = {}) => ({ X: cid.X ?? 0, Y: cid.Y ?? 0 });
 
 export const CHUNK = 64;
 const MINIMAP_ATLAS_SIZE = 512;
+const SYNC_BUDGET_MS = 4;
 
 // Once the server bans this tab, nothing may reconnect it.
 let bannedClient = false;
@@ -149,34 +151,6 @@ function b64ToU8(v) {
   return new Uint8Array(0);
 }
 
-// Deterministic helpers
-const splitmix64 = (state) => {
-  state = (state + 0x9e3779b97f4a7c15n) & 0xffffffffffffffffn;
-  state =
-    ((state ^ (state >> 30n)) * 0xbf58476d1ce4e5b9n) & 0xffffffffffffffffn;
-  state =
-    ((state ^ (state >> 27n)) * 0x94d049bb133111ebn) & 0xffffffffffffffffn;
-  return state ^ (state >> 31n);
-};
-
-const isMineWith = (seed, density, cell) => {
-  // Validate seed
-  if (typeof seed !== "bigint" || seed < 0n) return null;
-
-  // Validate cell
-  if (!Number.isInteger(cell) || cell < 0 || cell >= 4096) return null;
-
-  // Validate density type
-  if (typeof density !== "number" || !Number.isFinite(density)) return null;
-
-  // Clamp density to [0, 1]
-  const clampedDensity = Math.max(0, Math.min(1, density));
-
-  const cellSeed = splitmix64(seed + BigInt(cell));
-  const threshold = Math.floor(clampedDensity * 100);
-  return Number(cellSeed % 100n) < threshold;
-};
-
 // Convert world coordinates to chunk and cell index coordinates
 const worldToChunk = (worldX, worldY) => {
   const chunkX = Math.floor(worldX / CHUNK);
@@ -203,6 +177,8 @@ export const useGameState = () => {
   const lastViewSentRef = useRef({
     startX: null,
     startY: null,
+    centerX: 0,
+    centerY: 0,
     w: 0,
     h: 0,
     at: 0,
@@ -215,7 +191,9 @@ export const useGameState = () => {
   const [username, setUsername] = useState(initialName);
   const [scorePopups, setScorePopups] = useState([]);
   const [hintPopups, setHintPopups] = useState([]);
-  const [tick, setTick] = useState(0);
+  // Set by App.jsx: called after a change to the cells or players on the board
+  const onBoardChangeRef = useRef(null);
+  const boardChanged = useCallback(() => onBoardChangeRef.current?.(), []);
   const [updateError, setUpdateError] = useState("");
   const [joinError, setJoinError] = useState("");
   // Advancements: lifetime stats + unlock sets synced on join, toasts on unlock
@@ -245,6 +223,7 @@ export const useGameState = () => {
           socket.send(encodeMsg({ overviewSubscribe }));
       }
     );
+  const [standInTiles] = useState(() => new OverviewTiles(null, () => {}, 32));
   const reconnectTimerRef = useRef(null);
   const reconnectAttemptRef = useRef(0);
   const connectionEnabledRef = useRef(false);
@@ -589,9 +568,7 @@ export const useGameState = () => {
     }, 50);
   }, []);
 
-  // Per-chunk mine bitmaps: one BigInt hashing pass per chunk, then every
-  // mine/adjacency query is a typed-array read. Dense (merged-world) chunk
-  // syncs were spending hundreds of ms/viewport in per-neighbor BigInt math.
+  // One hashing pass per chunk; every mine query is then a typed-array read.
   const mineMapCache = useRef(new Map()); // chunkKey -> Uint8Array(4096) of 0/1
 
   const getMineMap = useCallback((chunkKey) => {
@@ -600,8 +577,7 @@ export const useGameState = () => {
     const seed = seedCache.current.get(chunkKey);
     const d = densityCache.current.get(chunkKey);
     if (seed == null || d == null) return null;
-    mm = new Uint8Array(CHUNK * CHUNK);
-    for (let i = 0; i < mm.length; i++) mm[i] = isMineWith(seed, d, i) ? 1 : 0;
+    mm = buildMineMap(seed, d);
     mineMapCache.current.set(chunkKey, mm);
     return mm;
   }, []);
@@ -719,62 +695,32 @@ export const useGameState = () => {
     [countAdjacentMines, bumpChunkVersion, getMineMap]
   );
 
+  const cacheSeed = useCallback(({ chunkId, seed, density }) => {
+    const { X, Y } = normalizeChunkId(chunkId);
+    const chunkKey = `${X},${Y}`;
+    seedCache.current.set(
+      chunkKey,
+      new DataView(seed.buffer, seed.byteOffset, 8).getBigUint64(0, true)
+    );
+    if (typeof density === "number")
+      densityCache.current.set(chunkKey, density);
+    return chunkKey;
+  }, []);
+
   const applyChunkSync = useCallback(
-    (data) => {
-      const { chunkId, seed, reveals, flagGroups: fgRaw, density } = data;
+    ({ chunkId, reveals, flagGroups }) => {
       const { X, Y } = normalizeChunkId(chunkId);
       const chunkKey = `${X},${Y}`;
-      const seedBigInt = new DataView(
-        seed.buffer,
-        seed.byteOffset,
-        8
-      ).getBigUint64(0, true);
-      seedCache.current.set(chunkKey, seedBigInt);
-      if (typeof density === "number")
-        densityCache.current.set(chunkKey, density);
+      for (const { flagID, cells } of flagGroups ?? [])
+        for (const cell of cells?.cells ?? [])
+          flaggedCellsRef.current.setCell(chunkKey, cell, flagID);
 
-      const flagGroups = Array.isArray(fgRaw) ? fgRaw : [];
-      for (const group of flagGroups) {
-        const { flagID, cells } = group;
-        let cellList = [];
-        if (cells && typeof cells === "object") {
-          if (Array.isArray(cells.cells)) {
-            cellList = cells.cells;
-          } else if (Array.isArray(cells)) {
-            cellList = cells;
-          }
-        }
-        for (const cell of cellList) {
-          const localX = cell % CHUNK;
-          const localY = Math.floor(cell / CHUNK);
-          const flagWorldX = X * CHUNK + localX;
-          const flagWorldY = Y * CHUNK + localY;
-          flaggedCellsRef.current.set(`${flagWorldX},${flagWorldY}`, flagID);
-        }
-      }
-
-      const view = new DataView(
-        reveals.buffer,
-        reveals.byteOffset,
-        reveals.byteLength
+      const incomplete = applyReveals(
+        revealedCellsRef.current.ensure(chunkKey),
+        reveals,
+        (dx, dy) => getMineMap(`${X + dx},${Y + dy}`)
       );
-      const mm = getMineMap(chunkKey);
-      const st = revealedCellsRef.current.ensure(chunkKey);
-      for (let i = 0; i < CHUNK * CHUNK; i++) {
-        const wordIndex = Math.floor(i / CHUNK);
-        const bitIndex = i % CHUNK;
-        if (
-          (view.getBigUint64(wordIndex * 8, true) &
-            (1n << BigInt(bitIndex))) !==
-          0n
-        ) {
-          const isMineVal = mm ? mm[i] === 1 : false;
-          const adjacent = isMineVal ? 0 : countAdjacentMines(X, Y, i);
-          if (adjacent === -1) registerPendingAdjacency(chunkKey, i);
-          st[i] = packCell(isMineVal, adjacent);
-        }
-      }
-      // Any change to this chunk's content should bump its version
+      for (const cell of incomplete) registerPendingAdjacency(chunkKey, cell);
       bumpChunkVersion(X, Y);
 
       // This chunk's seed may complete the data neighbors were waiting on
@@ -784,13 +730,61 @@ export const useGameState = () => {
       requestAdjacentSeeds(X, Y);
     },
     [
-      countAdjacentMines,
       bumpChunkVersion,
       requestAdjacentSeeds,
       registerPendingAdjacency,
       recomputeAdjacencyAround,
       getMineMap,
     ]
+  );
+
+  // Zooming out delivers hundreds of chunks at once. They are applied over
+  // several frames; anything that needs their cells sooner calls flushSyncs.
+  const pendingSyncsRef = useRef(new Map()); // "cx,cy" -> ChunkSync
+  const syncFrameRef = useRef(null);
+
+  const flushSyncs = useCallback(
+    (chunkKey) => {
+      const pending = pendingSyncsRef.current;
+      const keys = chunkKey === undefined ? [...pending.keys()] : [chunkKey];
+      for (const key of keys) {
+        const sync = pending.get(key);
+        if (!sync) continue;
+        pending.delete(key);
+        applyChunkSync(sync);
+      }
+    },
+    [applyChunkSync]
+  );
+
+  const enqueueSyncs = useCallback(
+    (syncs) => {
+      const pending = pendingSyncsRef.current;
+      const { centerX, centerY } = lastViewSentRef.current;
+      const distance = ({ chunkId }) => {
+        const { X, Y } = normalizeChunkId(chunkId);
+        return Math.hypot(X - centerX, Y - centerY);
+      };
+      // All seeds first, so that numbers along chunk borders are complete.
+      for (const sync of syncs) pending.set(cacheSeed(sync), sync);
+      pendingSyncsRef.current = new Map(
+        [...pending].sort((a, b) => distance(a[1]) - distance(b[1]))
+      );
+      if (syncFrameRef.current != null) return;
+      const drain = () => {
+        syncFrameRef.current = null;
+        const start = performance.now();
+        for (const key of pendingSyncsRef.current.keys()) {
+          flushSyncs(key);
+          if (performance.now() - start > SYNC_BUDGET_MS) break;
+        }
+        boardChanged();
+        if (pendingSyncsRef.current.size)
+          syncFrameRef.current = requestAnimationFrame(drain);
+      };
+      drain();
+    },
+    [boardChanged, cacheSeed, flushSyncs]
   );
 
   // Count flags around a (world-coord) cell
@@ -902,6 +896,8 @@ export const useGameState = () => {
           lastViewSentRef.current = {
             startX,
             startY,
+            centerX: p.chunkX,
+            centerY: p.chunkY,
             w: chunksWide,
             h: chunksHigh,
             at: now,
@@ -990,6 +986,7 @@ export const useGameState = () => {
   const handleCellClick = useCallback(
     (worldX, worldY, isRightClick = false, isChord = false) => {
       if (!ws || !connected) return;
+      flushSyncs();
 
       const { chunkX, chunkY, cell } = worldToChunk(worldX, worldY);
       const flagKey = `${worldX},${worldY}`;
@@ -1145,7 +1142,7 @@ export const useGameState = () => {
         }
       }
 
-      setTick((t) => t + 1);
+      boardChanged();
 
       if (!didLocalMutation) return; // chord / click revealed nothing → abort
 
@@ -1182,6 +1179,7 @@ export const useGameState = () => {
       username,
       isMineAt,
       getMineMap,
+      flushSyncs,
     ]
   );
 
@@ -1230,6 +1228,7 @@ export const useGameState = () => {
       }
       minimapFullQueueRef.current = { batches: [], index: 0, changed: false };
       overviewTilesRef.current.onConnected();
+      standInTiles.onConnected();
       // Reconcile any desired minimap subscriptions accumulated before open
       const resubscribeAll = () => {
         try {
@@ -1295,6 +1294,7 @@ export const useGameState = () => {
         minimapActiveSubsRef.current.clear();
       } catch {}
       optimisticActions.current.clear();
+      pendingSyncsRef.current.clear();
       revealedCellsRef.current.clear();
       flaggedCellsRef.current.clear();
       playerFlagsRef.current.clear();
@@ -1415,20 +1415,18 @@ export const useGameState = () => {
               y,
               targetX,
               targetY,
+              easedAt: existing?.easedAt,
               flagId: p.flagId || 0,
             });
           }
         }
         activePlayersRef.current = newPlayers;
+        boardChanged();
       } else if (type === "chunkSync") {
-        applyChunkSync(data);
-        setTick((t) => t + 1);
+        enqueueSyncs([data]);
       } else if (type === "chunkRegionSync") {
         const region = PB.ChunkRegion.decode(data.chunks);
-        for (const cs of region.chunks || []) {
-          applyChunkSync(cs);
-        }
-        setTick((t) => t + 1);
+        enqueueSyncs(region.chunks || []);
       } else if (type === "minimapFullTile") {
         enqueueMinimapFullTiles([data], true);
       } else if (type === "minimapFullTileBatch") {
@@ -1504,6 +1502,7 @@ export const useGameState = () => {
 
         const optimisticAction = optimisticActions.current.get(requestId);
         if (!optimisticAction) return;
+        flushSyncs();
 
         // 1) Revert *all* optimistic changes for this action
         for (const [chunkKey, changes] of optimisticAction.entries()) {
@@ -1620,7 +1619,7 @@ export const useGameState = () => {
         }
 
         // force a re-render
-        setTick((t) => t + 1);
+        boardChanged();
       } else if (type === "chunkUpdateBroadcast") {
         const { chunkId, ...update } = data;
         const { X, Y } = normalizeChunkId(chunkId);
@@ -1632,6 +1631,7 @@ export const useGameState = () => {
             : null;
         if (!updateType) return; // Or log an error
         const updateData = update[updateType];
+        flushSyncs(chunkKey);
 
         // Flood-fill can spill into a never-seen chunk; fetch its seed so
         // the pending-adjacency recompute can fill in real numbers.
@@ -1698,7 +1698,7 @@ export const useGameState = () => {
           bumpChunkVersion(X, Y);
         }
 
-        setTick((t) => t + 1);
+        boardChanged();
       } else if (type === "advancementSync") {
         const stats = data.stats || {};
         // uint64 fields arrive as strings (longs: String); normalize
@@ -1762,7 +1762,7 @@ export const useGameState = () => {
             if (recomputeAdjacencyAround(X, Y)) adjacencyChanged = true;
           }
         }
-        if (adjacencyChanged) setTick((t) => t + 1);
+        if (adjacencyChanged) boardChanged();
       } else if (type === "leaderboard") {
         const entries = Array.isArray(data.entries) ? data.entries : [];
         // De-duplicate by name on the client defensively; keep the highest score
@@ -1908,8 +1908,7 @@ export const useGameState = () => {
     leaderboard,
     scorePopups,
     hintPopups,
-    tick,
-    setTick,
+    onBoardChangeRef,
     seedCache,
     revealedCellsRef,
     flaggedCellsRef,
@@ -1939,6 +1938,7 @@ export const useGameState = () => {
     // Minimap streaming
     minimapTilesRef,
     overviewTiles: overviewTilesRef.current,
+    standInTiles,
     updateMinimapSubscriptions: useCallback(
       (
         centerWorldX,
@@ -1947,7 +1947,7 @@ export const useGameState = () => {
         heightCells,
         marginTiles = 1,
         sourceKey = "default",
-        resolution = 64
+        resolution = currentResolutionRef.current
       ) => {
         const s = wsRef.current;
         if (!s || s.readyState !== WebSocket.OPEN) return;

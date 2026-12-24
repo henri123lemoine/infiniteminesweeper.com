@@ -20,9 +20,6 @@ if (chunkMatch) {
 assert(src.includes('const worldToChunk ='), 'worldToChunk helper present')
 if (src.includes('const worldToChunk =')) ok('worldToChunk present')
 
-assert(src.includes('const isMineWith ='), 'isMineWith helper present')
-if (src.includes('const isMineWith =')) ok('isMineWith present')
-
 const paletteInit = src.includes('const minimapPalette = new Uint32Array(256)')
 assert(paletteInit, 'minimap palette has 256 entries')
 if (paletteInit) ok('minimap palette sized 256')
@@ -37,11 +34,10 @@ assert(src.includes('function encodeMsg('), 'encodeMsg present')
 assert(src.includes('function decodeMsg('), 'decodeMsg present')
 ok('encodeMsg/decodeMsg present')
 
-// Behavioral unit tests for the packed cell store
 const { execFileSync } = await import('node:child_process')
 try {
-  execFileSync(process.execPath, [path.join(repoRoot, 'frontend', 'tests', 'cellstore-test.mjs')], { stdio: 'inherit' })
-  execFileSync(process.execPath, [path.join(repoRoot, 'frontend', 'tests', 'overview-tiles-test.mjs')], { stdio: 'inherit' })
+  for (const name of ['cellstore', 'overview-tiles', 'mines', 'camera'])
+    execFileSync(process.execPath, [path.join(repoRoot, 'frontend', 'tests', `${name}-test.mjs`)], { stdio: 'inherit' })
 } catch {
   process.exitCode = 1
 }

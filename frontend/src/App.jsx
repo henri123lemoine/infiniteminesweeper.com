@@ -3,20 +3,30 @@ import React, {
   useEffect,
   useRef,
   useCallback,
+  useLayoutEffect,
   useMemo,
 } from "react";
 import Minimap from "./Minimap.jsx";
 import OverviewMinimap from "./OverviewMinimap.jsx";
 import { planTiles } from "./overviewGeometry.js";
 import { useGameState, CHUNK } from "./useGameState.js";
-import { CanvasRenderer } from "./CanvasRenderer.js";
+import { createBoardRenderer, standInPlan } from "./BoardRenderer.js";
+import { Camera, easePlayers } from "./camera.js";
+import { CELL_SIZE } from "./cellArt.js";
 import FlagSelector from "./FlagSelector.jsx";
 import { usePinchPanZoom } from "./hooks/usePinchPanZoom.js";
 import { CELL_REVEALED } from "./cellStore.js";
 import { initSprites, getFlagIds, drawSprite } from "./sprites/index.js";
 import { CHAINS, achievementById } from "./achievements.js";
 
-const isEmbed = new URLSearchParams(window.location.search).has("embed");
+const MIN_ZOOM = 0.1;
+const MAX_ZOOM = 5;
+// How often a moving view reaches React, the server and session storage.
+const VIEW_COMMIT_MS = 100;
+
+const query = new URLSearchParams(window.location.search);
+const isEmbed = query.has("embed");
+const exposeState = __DEV__ || query.has("benchmark");
 
 // /@x,y links (from the Share button) open the board centered on that cell.
 const sharedLocation = (() => {
@@ -436,8 +446,7 @@ function App() {
     leaderboard,
     scorePopups,
     hintPopups,
-    tick,
-    setTick,
+    onBoardChangeRef,
     seedCache,
     revealedCellsRef,
     flaggedCellsRef,
@@ -451,6 +460,7 @@ function App() {
     clearMinimapSubscriptionsFor,
     minimapTilesRef,
     overviewTiles,
+    standInTiles,
     handleVisibilityChange,
     serverSpawnRef,
     activePlayersRef,
@@ -463,53 +473,162 @@ function App() {
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
 
-  // Camera/viewport state
-  const rendererRef = useRef(new CanvasRenderer());
-  const storedViewX = parseInt(sessionStorage.getItem("viewX") || "0", 10);
-  const storedViewY = parseInt(sessionStorage.getItem("viewY") || "0", 10);
-  const [viewX, setViewX] = useState(storedViewX);
-  const [viewY, setViewY] = useState(storedViewY);
-  const viewRef = useRef({ x: storedViewX, y: storedViewY });
-  // Zoom: use ref for frame-accurate math/rendering, state for UI/re-renders
-  // Start with mobile-friendly zoom level
-  const initialZoom = useMemo(() => {
+  // The camera changes on every frame of a movement; the state follows at a
+  // lower rate.
+  const [camera] = useState(() => {
     const isMobile = window.innerWidth <= 768 || window.innerHeight <= 768;
-    return isMobile ? 0.7 : 1; // Much more zoomed out on mobile
-  }, []);
-  const zoomRef = useRef(initialZoom);
-  const rafRef = useRef(null);
-  const guestCleanupRef = useRef(null);
-  const userMovedRef = useRef(false);
-  const userHasDraggedRef = useRef(false);
+    return new Camera({
+      x: parseFloat(sessionStorage.getItem("viewX")) || 0,
+      y: parseFloat(sessionStorage.getItem("viewY")) || 0,
+      zoom: isMobile ? 0.7 : 1,
+      minZoom: MIN_ZOOM,
+      maxZoom: MAX_ZOOM,
+    });
+  });
+  const [view, setView] = useState(() => ({
+    x: camera.x,
+    y: camera.y,
+    zoom: camera.zoom,
+  }));
+  const { x: viewX, y: viewY, zoom } = view;
+  const viewCommitRef = useRef({ timer: null, at: 0 });
+  const rendererRef = useRef(null);
+  const frameRef = useRef(null);
+  const lastFrameRef = useRef(0);
+  const drawnRef = useRef({});
+  const popupLayerRef = useRef(null);
+  const minimapFollowRef = useRef(null);
 
-  const commitViewRef = useCallback(() => {
-    setViewX(viewRef.current.x);
-    setViewY(viewRef.current.y);
-  }, []);
+  const scheduleViewCommit = useCallback(() => {
+    const commit = viewCommitRef.current;
+    if (commit.timer != null) return;
+    commit.timer = setTimeout(
+      () => {
+        commit.timer = null;
+        commit.at = performance.now();
+        setView({ x: camera.x, y: camera.y, zoom: camera.zoom });
+      },
+      Math.max(0, commit.at + VIEW_COMMIT_MS - performance.now())
+    );
+  }, [camera]);
 
-  const scheduleViewUpdate = useCallback(
-    (x, y) => {
-      viewRef.current.x = x;
-      viewRef.current.y = y;
-      if (!rafRef.current) {
-        rafRef.current = requestAnimationFrame(() => {
-          rafRef.current = null;
-          commitViewRef();
-        });
+  const placePopups = useCallback(() => {
+    for (const { dataset, style } of popupLayerRef.current?.children ?? []) {
+      const x = (dataset.x * CELL_SIZE - camera.x) * camera.zoom;
+      const y = (dataset.y * CELL_SIZE - camera.y) * camera.zoom;
+      style.transform = `translate(${x}px, ${y}px)`;
+    }
+  }, [camera]);
+  useLayoutEffect(placePopups, [placePopups, scorePopups, hintPopups]);
+
+  const drawFrame = useCallback(
+    (now) => {
+      frameRef.current = null;
+      const width = containerRef.current?.clientWidth;
+      const height = containerRef.current?.clientHeight;
+      if (!width || !height) return;
+      const elapsed = Math.min(100, now - lastFrameRef.current);
+      lastFrameRef.current = now;
+
+      let animating = camera.step(elapsed);
+      const { x, y, zoom } = camera;
+      const drawn = drawnRef.current;
+      const moved =
+        drawn.x !== x ||
+        drawn.y !== y ||
+        drawn.zoom !== zoom ||
+        drawn.width !== width ||
+        drawn.height !== height;
+      if (moved) {
+        drawnRef.current = { x, y, zoom, width, height };
+        standInTiles.want(standInPlan(camera, width, height, MIN_ZOOM));
+        placePopups();
+        minimapFollowRef.current?.();
+        scheduleViewCommit();
       }
+
+      const players = activePlayersRef.current;
+      easePlayers(players, now);
+      for (const player of players.values()) {
+        const screenX = (player.x * CELL_SIZE - x) * zoom;
+        const screenY = (player.y * CELL_SIZE - y) * zoom;
+        const left = Math.hypot(
+          player.targetX - player.x,
+          player.targetY - player.y
+        );
+        if (
+          left * CELL_SIZE * zoom > 0.25 &&
+          screenX > -CELL_SIZE * zoom &&
+          screenY > -CELL_SIZE * zoom &&
+          screenX < width &&
+          screenY < height
+        )
+          animating = true;
+      }
+
+      const unfinished = rendererRef.current.render({
+        camera,
+        width,
+        height,
+        pixelRatio: window.devicePixelRatio || 1,
+        revealedCells: revealedCellsRef.current,
+        flaggedCells: flaggedCellsRef.current,
+        chunkVersions: chunkVersionRef.current,
+        players,
+        standIns: standInTiles,
+        now,
+      });
+      if (exposeState)
+        window.__board = {
+          camera,
+          renderer: rendererRef.current,
+          idle: !animating && !unfinished,
+        };
+      if (animating || unfinished)
+        frameRef.current ??= requestAnimationFrame(drawFrame);
     },
-    [commitViewRef]
-  );
-  const [zoom, setZoom] = useState(initialZoom);
-  const [mainViewMoveToken, setMainViewMoveToken] = useState(0);
-  const bumpMainViewMove = useCallback(
-    () => setMainViewMoveToken((t) => t + 1),
-    []
+    [
+      camera,
+      standInTiles,
+      placePopups,
+      scheduleViewCommit,
+      activePlayersRef,
+      revealedCellsRef,
+      flaggedCellsRef,
+      chunkVersionRef,
+    ]
   );
 
-  // Rendering optimization refs
-  const lastRenderTime = useRef(0);
-  const renderRequestId = useRef(null);
+  const requestFrame = useCallback(() => {
+    if (frameRef.current != null) return;
+    // After a pause, an animation starts as if one frame had passed.
+    lastFrameRef.current = Math.max(
+      lastFrameRef.current,
+      performance.now() - 17
+    );
+    frameRef.current = requestAnimationFrame(drawFrame);
+  }, [drawFrame]);
+
+  useEffect(() => {
+    rendererRef.current ??= createBoardRenderer(
+      canvasRef.current,
+      MIN_ZOOM,
+      requestFrame
+    );
+    onBoardChangeRef.current = requestFrame;
+    standInTiles.onChange = requestFrame;
+    initSprites().then(requestFrame);
+    const observer = new ResizeObserver(requestFrame);
+    observer.observe(containerRef.current);
+    const commit = viewCommitRef.current;
+    return () => {
+      observer.disconnect();
+      onBoardChangeRef.current = standInTiles.onChange = null;
+      cancelAnimationFrame(frameRef.current);
+      clearTimeout(commit.timer);
+      frameRef.current = commit.timer = null;
+    };
+  }, [requestFrame, onBoardChangeRef, standInTiles]);
 
   // Leaderboard visibility and number formatting
   const [leaderboardVisible, setLeaderboardVisible] = useState(true);
@@ -589,15 +708,13 @@ function App() {
     return Math.round(Math.max(isMobile ? 120 : 160, Math.min(360, target))); // Smaller min size on mobile
   }, []);
   const [MINIMAP_SIZE, setMINIMAP_SIZE] = useState(() => computeMinimapSize());
-  const BASE_CELL_SIZE = 32;
-  const CELL_SIZE = BASE_CELL_SIZE;
 
   // Have the map ready by the time it is opened.
   useEffect(() => {
     const { innerWidth: width, innerHeight: height } = window;
     const center = (offset, side) =>
-      (offset + side / 2 / zoomRef.current) / CELL_SIZE - side / 4;
-    const { x, y } = viewRef.current;
+      (offset + side / 2 / camera.zoom) / CELL_SIZE - side / 4;
+    const { x, y } = camera;
     overviewTiles.prefetch(
       planTiles(
         { x: center(x, width), y: center(y, height), zoom: 2 },
@@ -615,93 +732,29 @@ function App() {
       if (!container) return { x: 0, y: 0 };
 
       const rect = container.getBoundingClientRect();
-      const z = zoomRef.current;
+      const z = camera.zoom;
       const canvasX = (screenX - rect.left) / z;
       const canvasY = (screenY - rect.top) / z;
 
       // Convert canvas pixels to world coordinates
-      const worldX = Math.floor((canvasX + viewRef.current.x) / CELL_SIZE);
-      const worldY = Math.floor((canvasY + viewRef.current.y) / CELL_SIZE);
+      const worldX = Math.floor((canvasX + camera.x) / CELL_SIZE);
+      const worldY = Math.floor((canvasY + camera.y) / CELL_SIZE);
 
       return { x: worldX, y: worldY };
     },
     [CELL_SIZE]
   );
 
-  // Add getNumberColor for Minesweeper number coloring
-  const getNumberColor = useCallback((num) => {
-    const colors = {
-      1: "#0000FF",
-      2: "#008000",
-      3: "#FF0000",
-      4: "#000080",
-      5: "#800000",
-      6: "#008080",
-      7: "#000000",
-      8: "#808080",
-    };
-    return colors[num] || "#000000";
-  }, []);
-
-  // Main Canvas Rendering
-  const render = useCallback(() => {
-    // Throttle rendering to 120fps max
-    const now = performance.now();
-    if (now - lastRenderTime.current < 8.33) {
-      if (!renderRequestId.current) {
-        renderRequestId.current = requestAnimationFrame(() => {
-          renderRequestId.current = null;
-          render();
-        });
-      }
-      return;
-    }
-    lastRenderTime.current = now;
-
-    if (!canvasRef.current || !containerRef.current) {
-      return;
-    }
-
-    rendererRef.current.render({
-      canvasRef,
-      containerRef,
-      viewRef,
-      zoom: zoomRef.current,
-      tick,
-      CELL_SIZE,
-      revealedCellsRef,
-      flaggedCellsRef,
-      chunkVersionRef,
-      worldToChunk,
-      getNumberColor,
-      flagID,
-      activePlayersRef,
-      // Lets the renderer finish budget-deferred chunk rasters next frame
-      requestRerender: () => {
-        if (!renderRequestId.current) {
-          renderRequestId.current = requestAnimationFrame(() => {
-            renderRequestId.current = null;
-            render();
-          });
-        }
-      },
-    });
-  }, [tick, getNumberColor, worldToChunk, flagID]);
-
   // Compute current viewport center and size in world cells
   const getViewportInfo = useCallback(() => {
     const container = containerRef.current;
     const width = container?.clientWidth || window.innerWidth || 0;
     const height = container?.clientHeight || window.innerHeight || 0;
-    const z = zoomRef.current;
+    const z = camera.zoom;
     const worldWidthCells = Math.ceil(width / z / CELL_SIZE);
     const worldHeightCells = Math.ceil(height / z / CELL_SIZE);
-    const centerWorldX = Math.floor(
-      (viewRef.current.x + width / z / 2) / CELL_SIZE
-    );
-    const centerWorldY = Math.floor(
-      (viewRef.current.y + height / z / 2) / CELL_SIZE
-    );
+    const centerWorldX = Math.floor((camera.x + width / z / 2) / CELL_SIZE);
+    const centerWorldY = Math.floor((camera.y + height / z / 2) / CELL_SIZE);
     return { worldWidthCells, worldHeightCells, centerWorldX, centerWorldY };
   }, [CELL_SIZE]);
 
@@ -782,17 +835,15 @@ function App() {
       }
 
       e.preventDefault(); // prevent page scroll
-      userMovedRef.current = true; // keyboard pan shouldn't trigger minimap recenter
       const dxPx = dxCells * CELL_SIZE;
       const dyPx = dyCells * CELL_SIZE;
-      // ArrowRight increases viewX to move camera right; ArrowDown increases viewY
-      scheduleViewUpdate(viewRef.current.x + dxPx, viewRef.current.y + dyPx);
-      bumpMainViewMove();
+      camera.glideBy(dxPx, dyPx);
+      requestFrame();
     };
 
     window.addEventListener("keydown", handleKeyDown, { passive: false });
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [CELL_SIZE, scheduleViewUpdate, connected, bumpMainViewMove]);
+  }, [camera, requestFrame, connected]);
 
   // Single WebSocket connection that starts in spectator mode
   useEffect(() => {
@@ -884,10 +935,7 @@ function App() {
     return () => window.removeEventListener("resize", onResize);
   }, [sendViewportUpdate, sendMinimapViewportUpdate, computeMinimapSize]);
 
-  // Sync viewRef to sessionStorage
   useEffect(() => {
-    viewRef.current.x = viewX;
-    viewRef.current.y = viewY;
     sessionStorage.setItem("viewX", String(viewX));
     sessionStorage.setItem("viewY", String(viewY));
   }, [viewX, viewY]);
@@ -950,30 +998,6 @@ function App() {
     }
   }, [handleVisibilityChange]);
 
-  // Cleanup RAF on unmount
-  useEffect(() => {
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      if (renderRequestId.current)
-        cancelAnimationFrame(renderRequestId.current);
-    };
-  }, []);
-
-  // Pre-load assets
-  useEffect(() => {
-    initSprites();
-  }, []);
-
-  // Trigger canvas redraw when the game OR the viewport changes
-  useEffect(() => {
-    if (!renderRequestId.current) {
-      renderRequestId.current = requestAnimationFrame(() => {
-        renderRequestId.current = null;
-        render();
-      });
-    }
-  }, [render, tick, viewX, viewY, zoom]);
-
   // Center camera helper
   const centerCameraOnWorld = useCallback(
     (worldX, worldY) => {
@@ -981,22 +1005,14 @@ function App() {
       if (!container) return;
       const centerX = container.clientWidth / 2;
       const centerY = container.clientHeight / 2;
-      const z = zoomRef.current;
-      const newViewX = worldX * CELL_SIZE - centerX / z;
-      const newViewY = worldY * CELL_SIZE - centerY / z;
-      scheduleViewUpdate(newViewX, newViewY);
+      const z = camera.zoom;
+      camera.jumpTo(
+        worldX * CELL_SIZE - centerX / z,
+        worldY * CELL_SIZE - centerY / z
+      );
+      requestFrame();
     },
-    [CELL_SIZE, scheduleViewUpdate]
-  );
-
-  // Double-click navigation from any minimap
-  const navigateToWorld = useCallback(
-    (worldX, worldY) => {
-      userMovedRef.current = true;
-      centerCameraOnWorld(worldX, worldY);
-      bumpMainViewMove();
-    },
-    [centerCameraOnWorld, bumpMainViewMove]
+    [camera, requestFrame]
   );
 
   // The path is dropped once applied so a reload restores the session's own
@@ -1005,24 +1021,24 @@ function App() {
   useEffect(() => {
     if (!sharedLocation || sharedLocationAppliedRef.current) return;
     sharedLocationAppliedRef.current = true;
-    navigateToWorld(sharedLocation.x, sharedLocation.y);
+    centerCameraOnWorld(sharedLocation.x, sharedLocation.y);
     window.history.replaceState(
       null,
       "",
       "/" + window.location.search + window.location.hash
     );
-  }, [navigateToWorld]);
+  }, [centerCameraOnWorld]);
 
   const [shareStatus, setShareStatus] = useState("");
   const shareLocation = useCallback(async () => {
     const container = containerRef.current;
     if (!container) return;
-    const z = zoomRef.current;
+    const z = camera.zoom;
     const x = Math.floor(
-      (viewRef.current.x + container.clientWidth / 2 / z) / CELL_SIZE
+      (camera.x + container.clientWidth / 2 / z) / CELL_SIZE
     );
     const y = Math.floor(
-      (viewRef.current.y + container.clientHeight / 2 / z) / CELL_SIZE
+      (camera.y + container.clientHeight / 2 / z) / CELL_SIZE
     );
     const url = `${window.location.origin}/@${x},${y}`;
     const touch = window.matchMedia?.("(pointer: coarse)").matches;
@@ -1070,59 +1086,24 @@ function App() {
       return {
         x: world.x,
         y: world.y,
-        viewX: viewRef.current.x,
-        viewY: viewRef.current.y,
-        zoom: zoomRef.current,
+        viewX: camera.x,
+        viewY: camera.y,
+        zoom: camera.zoom,
       };
     },
-    onPan: (deltaX, deltaY, context) => {
+    onPan: (deltaX, deltaY) => {
       if (!connected) return;
-      userMovedRef.current = true;
-      userHasDraggedRef.current = true;
-      const z = zoomRef.current;
-      scheduleViewUpdate(
-        context.viewStartX - deltaX / z,
-        context.viewStartY - deltaY / z
-      );
-      bumpMainViewMove();
+      camera.panBy(deltaX, deltaY);
+      requestFrame();
     },
-    onZoom: (zoomFactor, anchor, context) => {
+    onZoom: (zoomFactor, anchor, point) => {
       if (!connected) return;
-      userMovedRef.current = true;
-
-      const MIN_ZOOM = 0.1;
-      const MAX_ZOOM = 5;
-
-      if (context.targetZoom) {
-        // Pinch zoom with pre-calculated values
-        zoomRef.current = context.targetZoom;
-        scheduleViewUpdate(context.newViewX, context.newViewY);
-        setZoom(context.targetZoom);
+      if (point.targetZoom) {
+        camera.jumpTo(point.newViewX, point.newViewY, point.targetZoom);
       } else {
-        // Wheel zoom
-        const prevZoom = zoomRef.current;
-        const targetZoom = Math.min(
-          Math.max(prevZoom * zoomFactor, MIN_ZOOM),
-          MAX_ZOOM
-        );
-
-        const container = containerRef.current;
-        if (!container) return;
-        const rect = container.getBoundingClientRect();
-        const mouseX = context.x;
-        const mouseY = context.y;
-
-        const worldX = viewRef.current.x + mouseX / prevZoom;
-        const worldY = viewRef.current.y + mouseY / prevZoom;
-        const newViewX = worldX - mouseX / targetZoom;
-        const newViewY = worldY - mouseY / targetZoom;
-
-        zoomRef.current = targetZoom;
-        scheduleViewUpdate(newViewX, newViewY);
-        setZoom(targetZoom);
+        camera.zoomBy(zoomFactor ** (point.pinch ? 12 : 1.6), point.x, point.y);
       }
-
-      bumpMainViewMove();
+      requestFrame();
     },
     onLongPress: (worldX, worldY, isLongPress) => {
       if (!connected) return;
@@ -1139,17 +1120,11 @@ function App() {
         // This was a right-click or long press - place flag
         handleCellClick(worldX, worldY, true);
       }
-
-      // Commit final view
-      if (rafRef.current) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-        commitViewRef();
-      }
     },
-    minZoom: 0.1,
-    maxZoom: 5,
+    minZoom: MIN_ZOOM,
+    maxZoom: MAX_ZOOM,
     dragDelayMs: 150,
+    useIncrementalPan: true,
   });
 
   // Fetch hotspot metadata (no auto-centering; user must drag to move the camera)
@@ -1189,16 +1164,6 @@ function App() {
 
   // No separate spectator connection needed - unified connection starts in spectator mode
 
-  // Handle window resize
-  useEffect(() => {
-    const handleResize = () => {
-      setTick((t) => t + 1);
-    };
-
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
-  }, []);
-
   const topPlayers = useMemo(() => {
     return leaderboard.slice(0, 10);
   }, [leaderboard]);
@@ -1207,7 +1172,7 @@ function App() {
   const container = containerRef.current || { clientWidth: 0, clientHeight: 0 };
   const containerWidth = container.clientWidth;
   const containerHeight = container.clientHeight;
-  const debugZoom = zoomRef.current;
+  const debugZoom = camera.zoom;
   const centerWorldX = Math.floor(
     (viewX + containerWidth / 2 / debugZoom) / CELL_SIZE
   );
@@ -1256,14 +1221,13 @@ function App() {
     setNameInput(localStorage.getItem("username") || nameInput);
     // Suggest a contrasting flag based on visible flags near center
     try {
-      const z = zoomRef.current;
+      const z = camera.zoom;
       const centerX = Math.floor(
-        (viewRef.current.x + (containerRef.current?.clientWidth || 0) / 2 / z) /
+        (camera.x + (containerRef.current?.clientWidth || 0) / 2 / z) /
           CELL_SIZE
       );
       const centerY = Math.floor(
-        (viewRef.current.y +
-          (containerRef.current?.clientHeight || 0) / 2 / z) /
+        (camera.y + (containerRef.current?.clientHeight || 0) / 2 / z) /
           CELL_SIZE
       );
       const R = 8; // radius in cells to scan for flags
@@ -1310,7 +1274,7 @@ function App() {
             overviewTiles={overviewTiles}
             activePlayersRef={activePlayersRef}
             onNavigate={(wx, wy) => {
-              navigateToWorld(wx, wy);
+              centerCameraOnWorld(wx, wy);
               setShowMinimapOverlay(false);
             }}
           />
@@ -1508,7 +1472,7 @@ function App() {
                   overviewTiles={overviewTiles}
                   activePlayersRef={activePlayersRef}
                   onNavigate={(wx, wy) => {
-                    navigateToWorld(wx, wy);
+                    centerCameraOnWorld(wx, wy);
                     if (connected) setShowHomeOverlay(false);
                   }}
                 />
@@ -1713,55 +1677,40 @@ function App() {
         <div ref={containerRef} className="canvas-container" {...bind}>
           <canvas ref={canvasRef} id="game-canvas" />
 
-          {scorePopups.map((p) => {
-            const vx = viewRef.current.x;
-            const vy = viewRef.current.y;
-            const z = zoomRef.current;
-            const x = (p.worldX * CELL_SIZE - vx) * z;
-            const y = (p.worldY * CELL_SIZE - vy) * z;
-            return (
-              <div
-                key={p.id}
-                className="score-popup"
-                style={{
-                  left: x,
-                  top: y,
-                  color: getScoreColor(p.delta),
-                  fontWeight: "bold",
-                  textShadow: "1px 1px 2px rgba(0,0,0,0.8)",
-                }}
-              >
-                {p.delta > 0 ? `+${p.delta}` : p.delta}
+          <div ref={popupLayerRef} className="popup-layer">
+            {scorePopups.map((p) => (
+              <div key={p.id} data-x={p.worldX} data-y={p.worldY}>
+                <div
+                  className="score-popup"
+                  style={{
+                    color: getScoreColor(p.delta),
+                    fontWeight: "bold",
+                    textShadow: "1px 1px 2px rgba(0,0,0,0.8)",
+                  }}
+                >
+                  {p.delta > 0 ? `+${p.delta}` : p.delta}
+                </div>
               </div>
-            );
-          })}
-
-          {hintPopups.map((h) => {
-            const vx = viewRef.current.x;
-            const vy = viewRef.current.y;
-            const z = zoomRef.current;
-            const x = (h.worldX * CELL_SIZE - vx) * z;
-            const y = (h.worldY * CELL_SIZE - vy) * z;
-            return (
-              <div
-                key={h.id}
-                style={{
-                  position: "absolute",
-                  left: x,
-                  top: y - 20,
-                  padding: "2px 6px",
-                  background: "rgba(0,0,0,0.7)",
-                  color: "#fff",
-                  borderRadius: 4,
-                  fontSize: 12,
-                  pointerEvents: "none",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {h.message}
+            ))}
+            {hintPopups.map((h) => (
+              <div key={h.id} data-x={h.worldX} data-y={h.worldY}>
+                <div
+                  style={{
+                    position: "absolute",
+                    top: -20,
+                    padding: "2px 6px",
+                    background: "rgba(0,0,0,0.7)",
+                    color: "#fff",
+                    borderRadius: 4,
+                    fontSize: 12,
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {h.message}
+                </div>
               </div>
-            );
-          })}
+            ))}
+          </div>
 
           {__DEV__ && (
             <div className="coordinates-debug">
@@ -1770,8 +1719,7 @@ function App() {
               >
                 {connected ? "Connected" : "Disconnected"}
               </div>
-              View: ({Math.round(viewRef.current.x)},{" "}
-              {Math.round(viewRef.current.y)})<br />
+              View: ({Math.round(camera.x)}, {Math.round(camera.y)})<br />
               Center: ({centerWorldX}, {centerWorldY})<br />
               Chunk: ({centerChunkX}, {centerChunkY})<br />
               Density:{" "}
@@ -1783,19 +1731,16 @@ function App() {
 
       <Minimap
         disabled={showMinimapOverlay}
-        CELL_SIZE={CELL_SIZE}
         MINIMAP_SIZE={MINIMAP_SIZE}
-        zoom={zoom}
-        viewX={viewX}
-        viewY={viewY}
+        camera={camera}
+        followRef={minimapFollowRef}
         containerRef={containerRef}
         updateMinimapSubscriptions={updateMinimapSubscriptions}
         clearMinimapSubscriptionsFor={clearMinimapSubscriptionsFor}
         minimapTilesRef={minimapTilesRef}
         onOpenOverlay={() => setShowMinimapOverlay(true)}
-        mainViewMoveToken={mainViewMoveToken}
         activePlayersRef={activePlayersRef}
-        onNavigate={navigateToWorld}
+        onNavigate={centerCameraOnWorld}
       />
 
       <div className="leaderboard">
