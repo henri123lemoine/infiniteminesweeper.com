@@ -242,3 +242,41 @@ The new cold/load scripts require localhost. The final browser check covers
 rapid and slow zooming, panning, correct overview resolutions, payload limits,
 and return-to-view behavior. Perform a manual gameplay check with `make go-run`
 before merging.
+
+## Full-world minimap zoom
+
+The game view and regional minimap keep their existing limits. Beyond the
+regional snapshot budget, the expanded minimap uses a single public, cached
+world PNG with matching origin and scale headers. Its adaptive power-of-two
+scale combines occupied chunks into pixels; the extent can grow without
+allocating a dense image at one pixel per chunk. Each image is at most
+2,048 pixels per side and 1,048,576 pixels overall. Empty space is not walked.
+At coarse scales, the game-state lock is released before aggregation and encoding; the cached
+response is shared by every viewer and rebuilt at most once per 30 seconds
+when requested. At these very wide zooms, the map is a periodic snapshot rather
+than a live per-chunk subscription. Player positions remain live.
+
+The client fits the explored extent at its new minimum zoom, uses the map while
+panning at that scale, and returns to bounded regional snapshots when zooming
+back in. Its extra decoded map costs at most 4 MiB of pixel storage, apart from
+transient decoding and browser overhead.
+
+For validation on a disposable large-world local instance:
+
+```sh
+go test ./backend -run '^TestWorldOverview' -bench '^BenchmarkWorldOverview55kChunks' -benchmem
+node frontend/tests/run-frontend-tests.mjs
+BASE_URL=http://localhost:18088 node frontend/tests/world-overview-browser.mjs
+```
+
+The browser test needs a fixture whose explored extent exceeds the old minimum
+zoom. It verifies the whole-world fit, no new regional snapshots on deep panning,
+and return to regional detail at desktop and mobile viewport sizes. The older
+cold benchmark continues to target zoom 0.125 to preserve its regional test.
+Synthetic benchmarks do not measure production CPU credits, RSS or latency.
+
+On a synthetic 55,000-chunk world spanning approximately the December 2026
+world extent, with GOMAXPROCS=1 on a local Xeon Platinum 8573C, ten benchmark
+iterations averaged 10.7 ms and 5.65 MB allocated for a cold build; the cached
+lookup averaged 125 ns with no allocations (excludes HTTP response writing).
+These are not live Fly measurements.

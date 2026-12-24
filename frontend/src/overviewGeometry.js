@@ -75,3 +75,22 @@ export function overviewRunwayZoom(lod, width, height, zoom) {
   }
   return upper;
 }
+
+export function usesWorldOverview(zoom, width, height) {
+  return zoom < 1 / 64 || !fitsOverviewLOD(1, zoom, width, height);
+}
+
+export function fitWorldOverview(world, width, height) {
+  const spanX = world.widthChunks * 64;
+  const spanY = world.heightChunks * 64;
+  const zoom = Math.min(
+    OVERVIEW_MIN_ZOOM,
+    (0.95 * width) / spanX,
+    (0.95 * height) / spanY
+  );
+  return {
+    zoom,
+    x: world.originX * 64 + spanX / 2 - width / (2 * zoom),
+    y: world.originY * 64 + spanY / 2 - height / (2 * zoom),
+  };
+}

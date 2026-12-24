@@ -34,7 +34,7 @@ try {
         if (
           probe.gestureAt &&
           paint?.at >= probe.gestureAt &&
-          paint.zoom === 0.125
+          Math.abs(paint.zoom - 0.125) < 1e-8
         ) {
           for (const key of ["covered", "ready", "settled"]) {
             if (paint[key] && probe.timings[key] == null)
@@ -133,7 +133,8 @@ try {
       window.coldProbe.timings = {};
       canvas.dispatchEvent(
         new WheelEvent("wheel", {
-          deltaY: 8000,
+          deltaY:
+            Math.log(window.__minimapBenchmark.view.zoom / 0.125) / 0.0007,
           clientX: rect.x + rect.width / 2,
           clientY: rect.y + rect.height / 2,
           bubbles: true,
@@ -149,7 +150,10 @@ try {
           window.coldProbe.timings = {};
           canvas.dispatchEvent(
             new WheelEvent("wheel", {
-              deltaY: i % 2 ? 8000 : -8000,
+              deltaY:
+                Math.log(
+                  window.__minimapBenchmark.view.zoom / (i % 2 ? 0.125 : 8)
+                ) / 0.0007,
               clientX: rect.x + rect.width / 2,
               clientY: rect.y + rect.height / 2,
               bubbles: true,
@@ -164,7 +168,7 @@ try {
     try {
       await page.waitForFunction(
         () =>
-          window.__minimapBenchmark?.view.zoom === 0.125 &&
+          Math.abs(window.__minimapBenchmark?.view.zoom - 0.125) < 1e-8 &&
           window.__minimapBenchmark.targetReady,
         null,
         { timeout: process.env.DROP_FIRST ? 20000 : 8000 }

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { usePinchPanZoom } from "./hooks/usePinchPanZoom.js";
 import { getHexForFlag } from "./sprites/index.js";
+import { fetchWorldOverview } from "./worldOverview.js";
 
 import {
   OVERVIEW_MIN_ZOOM as MIN_ZOOM,
@@ -8,6 +9,8 @@ import {
   overviewRegionForView,
   overviewPreviewForView,
   overviewRunwayZoom,
+  usesWorldOverview,
+  fitWorldOverview,
 } from "./overviewGeometry.js";
 export {
   targetOverviewLOD,
@@ -58,6 +61,15 @@ export default function OverviewMinimap({
   const zoomAtRef = useRef(0);
   const hasZoomedRef = useRef(false);
   const rafRef = useRef(null);
+  const [worldMap, setWorldMap] = useState(null);
+  const fitRef = useRef(false);
+  const pendingZoomRef = useRef(null);
+  const worldMode = usesWorldOverview(view.zoom, size.width, size.height);
+  const worldFit =
+    worldMap && size.width && size.height
+      ? fitWorldOverview(worldMap, size.width, size.height)
+      : null;
+  const minZoom = worldFit?.zoom ?? MIN_ZOOM;
   const lod = targetOverviewLOD(view.zoom, size.width, size.height);
 
   const setCurrentView = useCallback((next) => {
@@ -65,7 +77,44 @@ export default function OverviewMinimap({
     setView(next);
   }, []);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer;
+    const refresh = async () => {
+      try {
+        const map = await fetchWorldOverview(controller.signal);
+        if (!controller.signal.aborted) setWorldMap(map);
+      } catch {
+        // Regional navigation remains available if the world snapshot fails.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(refresh, 30000);
+    };
+    refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!worldMap || !size.width || !size.height) return;
+    const fit = fitWorldOverview(worldMap, size.width, size.height);
+    const pending = pendingZoomRef.current;
+    pendingZoomRef.current = null;
+    if (fitRef.current || (pending && pending.zoom <= fit.zoom)) {
+      fitRef.current = true;
+      setCurrentView(fit);
+    } else if (pending) {
+      setCurrentView({
+        zoom: pending.zoom,
+        x: pending.worldX - pending.pointX / pending.zoom,
+        y: pending.worldY - pending.pointY / pending.zoom,
+      });
+    }
+  }, [worldMap, size.width, size.height, setCurrentView]);
+
   const centerOnMainView = useCallback(() => {
+    if (fitRef.current) return;
     const root = rootRef.current;
     const game = containerRef?.current;
     if (!root) return;
@@ -115,6 +164,7 @@ export default function OverviewMinimap({
     (requestedLOD) => {
       if (!size.width || !size.height) return;
       const current = viewRef.current;
+      if (usesWorldOverview(current.zoom, size.width, size.height)) return;
       const bounds = {
         left: current.x,
         top: current.y,
@@ -202,7 +252,7 @@ export default function OverviewMinimap({
   );
 
   useEffect(() => {
-    if (!size.width || !size.height) return;
+    if (!size.width || !size.height || worldMode) return;
     const preview = overviewPreviewForView(
       viewRef.current,
       size.width,
@@ -225,10 +275,18 @@ export default function OverviewMinimap({
     requestOverview,
     size.height,
     size.width,
+    worldMode,
   ]);
 
   useEffect(() => {
-    if (!size.width || !size.height) return;
+    if (worldMode) {
+      requestedRef.current = null;
+      releaseOverview();
+    }
+  }, [worldMode, releaseOverview, overviewConnectionGeneration]);
+
+  useEffect(() => {
+    if (!size.width || !size.height || worldMode) return;
     const current = viewRef.current;
     const cache = overviewCacheRef.current;
     const candidate = cache.findClosestForView(
@@ -257,12 +315,20 @@ export default function OverviewMinimap({
       activeRecordRef.current = candidate;
       setActiveRecord(candidate);
     }
-  }, [lod, overviewCacheRef, overviewTick, size.height, size.width, view]);
+  }, [
+    lod,
+    overviewCacheRef,
+    overviewTick,
+    size.height,
+    size.width,
+    view,
+    worldMode,
+  ]);
 
   useEffect(() => {
-    if (!size.width || !size.height) return;
+    if (!size.width || !size.height || worldMode) return;
     const settleDelay = () =>
-      viewRef.current.zoom === MIN_ZOOM && zoomSpeedRef.current > 0
+      viewRef.current.zoom === minZoom && zoomSpeedRef.current > 0
         ? 0
         : zoomSpeedRef.current > 0.004
           ? 180
@@ -297,7 +363,16 @@ export default function OverviewMinimap({
     };
     timer = setTimeout(requestWhenSettled, delay);
     return () => clearTimeout(timer);
-  }, [lod, overviewCacheRef, requestLOD, size.height, size.width, view]);
+  }, [
+    lod,
+    minZoom,
+    overviewCacheRef,
+    requestLOD,
+    size.height,
+    size.width,
+    view,
+    worldMode,
+  ]);
 
   const paint = useCallback(() => {
     rafRef.current = null;
@@ -339,7 +414,21 @@ export default function OverviewMinimap({
         source.heightChunks * CHUNK * current.zoom
       );
     };
+    const wide = usesWorldOverview(current.zoom, width, height);
     if (
+      worldMap &&
+      (wide ||
+        !overviewCacheRef.current.recordContainsView(
+          record,
+          current.x,
+          current.y,
+          current.x + width / current.zoom,
+          current.y + height / current.zoom
+        ))
+    )
+      drawRecord(worldMap);
+    if (
+      !wide &&
       record &&
       !overviewCacheRef.current.recordContainsView(
         record,
@@ -359,7 +448,7 @@ export default function OverviewMinimap({
       if (preview && preview !== record) drawRecord(preview);
     }
     const previous = previousRecordRef.current;
-    if (record && previous) {
+    if (!wide && record && previous) {
       const elapsed = performance.now() - transitionStartedRef.current;
       const progress = Math.min(1, elapsed / LOD_FADE_MS);
       const eased = progress * progress * (3 - 2 * progress);
@@ -373,7 +462,7 @@ export default function OverviewMinimap({
       } else {
         previousRecordRef.current = null;
       }
-    } else if (record) {
+    } else if (record && (!wide || !worldMap)) {
       drawRecord(record);
     }
 
@@ -387,11 +476,14 @@ export default function OverviewMinimap({
           current.y + height / current.zoom
         );
       const target = targetOverviewLOD(current.zoom, width, height);
-      const ready = record?.lod === target && coversView(record);
+      const ready = wide
+        ? Boolean(worldMap)
+        : record?.lod === target && coversView(record);
       window.__minimapPaint = {
         at: performance.now(),
         zoom: current.zoom,
         covered:
+          Boolean(worldMap) ||
           coversView(record) ||
           Boolean(
             record &&
@@ -404,7 +496,7 @@ export default function OverviewMinimap({
             )
           ),
         ready,
-        settled: ready && !previousRecordRef.current,
+        settled: ready && (wide || !previousRecordRef.current),
       };
     }
 
@@ -448,6 +540,7 @@ export default function OverviewMinimap({
     viewX,
     viewY,
     zoom,
+    worldMap,
   ]);
 
   const schedulePaint = useCallback(() => {
@@ -474,9 +567,18 @@ export default function OverviewMinimap({
 
   const { bind } = usePinchPanZoom({
     elementRef: canvasRef,
-    getPointToWorld: () => ({ ...viewRef.current, mode: "overlay" }),
+    getPointToWorld: () => ({
+      ...viewRef.current,
+      viewX: viewRef.current.x,
+      viewY: viewRef.current.y,
+      mode: "overlay",
+    }),
+    minZoom,
+    maxZoom: MAX_ZOOM,
     onPan: (deltaX, deltaY) => {
       const current = viewRef.current;
+      fitRef.current = false;
+      pendingZoomRef.current = null;
       zoomSpeedRef.current = 0;
       interactionAtRef.current = performance.now();
       setCurrentView({
@@ -485,15 +587,32 @@ export default function OverviewMinimap({
         y: current.y - deltaY / current.zoom,
       });
     },
-    onZoom: (factor, _anchor, point) => {
+    onZoom: (factor, anchor, point) => {
       const current = viewRef.current;
-      const nextZoom = Math.min(
-        MAX_ZOOM,
-        Math.max(MIN_ZOOM, current.zoom * factor)
-      );
-      if (nextZoom === current.zoom) return;
-      const worldX = current.x + point.x / current.zoom;
-      const worldY = current.y + point.y / current.zoom;
+      const baseZoom =
+        factor < 1 && pendingZoomRef.current
+          ? pendingZoomRef.current.zoom
+          : current.zoom;
+      const desired = point.targetZoom ?? baseZoom * factor;
+      const nextZoom = Math.min(MAX_ZOOM, Math.max(minZoom, desired));
+      const worldX = point.targetZoom
+        ? anchor.x
+        : current.x + point.x / current.zoom;
+      const worldY = point.targetZoom
+        ? anchor.y
+        : current.y + point.y / current.zoom;
+      pendingZoomRef.current =
+        !worldFit && desired < MIN_ZOOM
+          ? { zoom: desired, worldX, worldY, pointX: point.x, pointY: point.y }
+          : null;
+      if (desired <= minZoom && worldFit) {
+        if (fitRef.current && nextZoom === current.zoom) return;
+        fitRef.current = true;
+        setCurrentView(worldFit);
+        return;
+      }
+      if (nextZoom === current.zoom && !point.targetZoom) return;
+      fitRef.current = false;
       const now = performance.now();
       const elapsed = now - zoomAtRef.current;
       const zoomDistance = Math.abs(Math.log(nextZoom / current.zoom));
@@ -538,20 +657,31 @@ export default function OverviewMinimap({
     [onNavigate]
   );
 
-  const targetReady =
-    activeRecord?.lod === lod &&
-    overviewCacheRef.current.recordContainsView(
-      activeRecord,
-      view.x,
-      view.y,
-      view.x + size.width / view.zoom,
-      view.y + size.height / view.zoom
-    );
+  const targetReady = worldMode
+    ? Boolean(worldMap)
+    : activeRecord?.lod === lod &&
+      overviewCacheRef.current.recordContainsView(
+        activeRecord,
+        view.x,
+        view.y,
+        view.x + size.width / view.zoom,
+        view.y + size.height / view.zoom
+      );
   const cacheStats = overviewCacheRef.current.stats();
   if ((__DEV__ || benchmarkEnabled) && typeof window !== "undefined") {
     window.__minimapBenchmark = {
-      targetLOD: lod,
-      activeLOD: activeRecord?.lod || 0,
+      targetLOD: worldMode ? worldMap?.lod || 0 : lod,
+      activeLOD: worldMode ? worldMap?.lod || 0 : activeRecord?.lod || 0,
+      worldMode,
+      minZoom,
+      worldBounds: worldMap
+        ? {
+            originX: worldMap.originX,
+            originY: worldMap.originY,
+            widthChunks: worldMap.widthChunks,
+            heightChunks: worldMap.heightChunks,
+          }
+        : null,
       targetReady,
       activeRegion: activeRecord
         ? {
@@ -573,8 +703,10 @@ export default function OverviewMinimap({
     <div
       ref={rootRef}
       data-testid="overview-minimap"
-      data-target-lod={lod}
-      data-active-lod={activeRecord?.lod || 0}
+      data-target-lod={worldMode ? worldMap?.lod || 0 : lod}
+      data-active-lod={worldMode ? worldMap?.lod || 0 : activeRecord?.lod || 0}
+      data-world-mode={worldMode ? "true" : "false"}
+      data-min-zoom={minZoom}
       data-target-ready={targetReady ? "true" : "false"}
       data-coherent="true"
       data-cache-bytes={cacheStats.bytes}

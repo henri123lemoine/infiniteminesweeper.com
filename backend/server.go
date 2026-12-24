@@ -158,7 +158,8 @@ type Server struct {
 	overviewPatchBytes uint64
 	overviewWireBytes  uint64
 
-	statsPage statsPageCache
+	statsPage     statsPageCache
+	worldOverview worldOverviewCache
 
 	banned    atomic.Pointer[banList]
 	banFileMu sync.Mutex
