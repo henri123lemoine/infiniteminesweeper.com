@@ -27,6 +27,12 @@ const paletteInit = src.includes('const minimapPalette = new Uint32Array(256)')
 assert(paletteInit, 'minimap palette has 256 entries')
 if (paletteInit) ok('minimap palette sized 256')
 
+const backendPalette = fs.readFileSync(path.join(repoRoot, 'backend', 'overview_palette.go'), 'utf8')
+const levels = (text, pattern) => text.match(pattern)?.[1].replace(/\s/g, '')
+const mixedColors = levels(src, /overviewLevels = \[([\d, ]+)\]/)
+assert(mixedColors && mixedColors === levels(backendPalette, /overviewColorLevels = [^{]*\{([\d, ]+)\}/),
+  'overview palettes match')
+
 assert(src.includes('function encodeMsg('), 'encodeMsg present')
 assert(src.includes('function decodeMsg('), 'decodeMsg present')
 ok('encodeMsg/decodeMsg present')
@@ -35,9 +41,7 @@ ok('encodeMsg/decodeMsg present')
 const { execFileSync } = await import('node:child_process')
 try {
   execFileSync(process.execPath, [path.join(repoRoot, 'frontend', 'tests', 'cellstore-test.mjs')], { stdio: 'inherit' })
-  execFileSync(process.execPath, [path.join(repoRoot, 'frontend', 'tests', 'overview-cache-test.mjs')], { stdio: 'inherit' })
-  execFileSync(process.execPath, [path.join(repoRoot, 'frontend', 'tests', 'overview-requests-test.mjs')], { stdio: 'inherit' })
-  execFileSync(process.execPath, [path.join(repoRoot, 'frontend', 'tests', 'world-overview-test.mjs')], { stdio: 'inherit' })
+  execFileSync(process.execPath, [path.join(repoRoot, 'frontend', 'tests', 'overview-tiles-test.mjs')], { stdio: 'inherit' })
 } catch {
   process.exitCode = 1
 }

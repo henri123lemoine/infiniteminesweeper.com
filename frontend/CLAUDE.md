@@ -34,10 +34,13 @@ React SPA with WebSocket game client, canvas rendering, and optimistic state upd
 - Coordinate transforms: world ↔ chunk ↔ screen
 - Spritesheet-based rendering using generated assets (see `assets/sprites.yaml`)
 
-**Minimap.jsx** - Dual-mode minimap
+**Minimap.jsx** - Corner minimap during gameplay
 
-- HUD mode: corner overlay during gameplay
-- Full-screen overlay mode with navigation
+**OverviewMinimap.jsx** - Full-screen map
+
+- `overviewGeometry.js`: tile pyramid, which levels and tiles a view needs
+- `overviewTiles.js`: fetches tiles over HTTP, applies patches from the WebSocket
+- See `docs/PERFORMANCE.md` for the design
 
 **FlagSelector.jsx** - Flag customization UI
 

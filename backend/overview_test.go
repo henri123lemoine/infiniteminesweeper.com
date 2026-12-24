@@ -2,6 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	pb "github.com/henri123lemoine/infiniteminesweeper.com/backend/gen/proto"
@@ -15,194 +22,288 @@ func overviewTestChunk(seed uint32) *ChunkBits {
 	return bits
 }
 
-func TestOverviewPyramidAveragesColorWithoutSamplingPatterns(t *testing.T) {
-	full := make([]byte, ChunkSize*ChunkSize)
-	for y := 0; y < ChunkSize; y++ {
-		for x := 0; x < ChunkSize; x++ {
-			full[y*ChunkSize+x] = byte((x + y) & 1)
-		}
-	}
-	tile := computeOverviewTileFromFull(full)
-	for _, pixels := range [][]byte{tile.LOD1[:], tile.LOD2[:], tile.LOD4[:], tile.LOD8[:], tile.LOD12[:], tile.LOD16[:], downsampleOverviewColor(full, 32)} {
-		for _, index := range pixels {
-			if index != pixels[0] {
-				t.Fatal("equal color mixtures produced a positional pattern")
-			}
-		}
-	}
-	index := tile.LOD8[0]
-	if index < overviewColorBase {
-		t.Fatalf("mixed block retained categorical palette index %d", index)
-	}
-	color := overviewPaletteRGB[index]
-	if color[0] < 120 || color[1] < 120 || color[2] < 120 {
-		t.Fatalf("filtered average is unexpectedly dark: %v", color)
-	}
-}
-
-func TestOverviewAreaFilterCoversChunkEdges(t *testing.T) {
-	full := bytes.Repeat([]byte{2}, ChunkSize*ChunkSize)
-	for y := 60; y < ChunkSize; y++ {
-		for x := 0; x < ChunkSize; x++ {
-			full[y*ChunkSize+x] = 1
-		}
-	}
-	for y := 0; y < ChunkSize; y++ {
-		for x := 60; x < ChunkSize; x++ {
-			full[y*ChunkSize+x] = 1
-		}
-	}
-	pixels := downsampleOverviewColor(full, 12)
-	if pixels[len(pixels)-1] == pixels[0] {
-		t.Fatal("fractional LOD ignored the bottom or right chunk edge")
-	}
-}
-
-func TestOverviewGlobalImagesMatchTilePyramid(t *testing.T) {
+func overviewTestServer(chunks ...ChunkID) *Server {
 	s := NewServer()
-	chunks := []ChunkID{{X: -2, Y: 3}, {X: 4, Y: -1}}
 	for i, cid := range chunks {
-		s.chunks[cid] = overviewTestChunk(uint32(i + 1))
+		s.chunks[cid] = overviewTestChunk(uint32(i))
 	}
 	s.rebuildOverviewLocked()
+	return s
+}
 
-	for _, lod := range overviewGlobalLODs {
-		image := s.overviewImages[lod]
-		if image == nil {
-			t.Fatalf("missing global LOD %d", lod)
-		}
-		if len(image.Pixels) > maxOverviewRegionPixels {
-			t.Fatalf("LOD %d exceeds global image cap", lod)
-		}
+func overviewGet(s *Server, path, etag string) *httptest.ResponseRecorder {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /overview/{level}/{x}/{y}", s.handleOverviewTile)
+	r := httptest.NewRequest("GET", "/overview/"+path, nil)
+	r.Header.Set("If-None-Match", etag)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	return w
+}
+
+func overviewDecode(t *testing.T, w *httptest.ResponseRecorder) *image.Paletted {
+	t.Helper()
+	img, err := png.Decode(bytes.NewReader(w.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("status %d: %v", w.Code, err)
+	}
+	return img.(*image.Paletted)
+}
+
+func TestOverviewTilesPlaceBlocksAtEveryLevel(t *testing.T) {
+	chunks := []ChunkID{{0, 0}, {-1, -1}, {-130, 77}, {900, -4000}}
+	s := overviewTestServer(chunks...)
+	for level := range overviewMaxLevel + 1 {
 		for _, cid := range chunks {
-			x := int(cid.X - image.OriginX)
-			y := int(cid.Y - image.OriginY)
-			width := image.WidthChunks * int(lod)
-			got := make([]byte, lod*lod)
-			for row := 0; row < int(lod); row++ {
-				start := (y*int(lod)+row)*width + x*int(lod)
-				copy(got[row*int(lod):(row+1)*int(lod)], image.Pixels[start:start+int(lod)])
+			tile := overviewTileOf(cid, level)
+			img := overviewDecode(t, overviewGet(s, fmt.Sprintf("%d/%d/%d", level, tile.x, tile.y), ""))
+			if img.Rect.Dx() != overviewTileSide || img.Rect.Dy() != overviewTileSide {
+				t.Fatalf("level %d: tile is %v", level, img.Rect)
 			}
-			if !bytes.Equal(got, s.overviewTiles[cid].pixels(lod)) {
-				t.Fatalf("global LOD %d differs at chunk %v", lod, cid)
+			block, side := overviewBlockOf(cid, level), overviewBlockSide(level)
+			want := s.overviewBlockLocked(level, block)
+			x := int(block.X)*side - int(tile.x)*overviewTileSide
+			y := int(block.Y)*side - int(tile.y)*overviewTileSide
+			for i, index := range want {
+				if got := img.ColorIndexAt(x+i%side, y+i/side); got != index {
+					t.Fatalf("level %d chunk %v pixel %d = %d, want %d", level, cid, i, got, index)
+				}
+			}
+			if level >= overviewChunkLevel && overviewPaletteRGB[want[0]] == overviewPaletteRGB[mmUnseen] {
+				t.Fatalf("level %d hides the isolated chunk %v", level, cid)
 			}
 		}
 	}
 }
 
-func TestOverviewDirtyRefreshUpdatesEveryLOD(t *testing.T) {
-	s := NewServer()
-	cid := ChunkID{X: 1, Y: 2}
-	s.chunks[cid] = overviewTestChunk(2)
-	s.rebuildOverviewLocked()
-	if len(s.overviewImages[8].Encoded) == 0 {
-		t.Fatal("global LOD 8 snapshot was not pre-encoded")
+func TestOverviewUnexploredAndInvalidTiles(t *testing.T) {
+	s := overviewTestServer(ChunkID{})
+	for path, want := range map[string]int{
+		"0/5000/5000": http.StatusNoContent, "5/-400/3": http.StatusNoContent,
+		"11/2147483647/-2147483648": http.StatusNoContent,
+		"12/0/0":                    http.StatusNotFound, "-1/0/0": http.StatusNotFound,
+		"3/99999999999/0": http.StatusNotFound, "3/a/0": http.StatusNotFound,
+	} {
+		if w := overviewGet(s, path, ""); w.Code != want {
+			t.Errorf("%s = %d, want %d", path, w.Code, want)
+		}
 	}
-	previousRevision := s.overviewRevision
-	s.chunks[cid][63] ^= 1 << 5
+	if len(s.overviewCache.entries) != 0 || s.overviewCache.bytes != 0 {
+		t.Fatal("unexplored tiles took up cache space")
+	}
+}
+
+func TestOverviewTileCacheFollowsTheWorld(t *testing.T) {
+	cid := ChunkID{X: 3, Y: 2}
+	s := overviewTestServer(cid, ChunkID{X: 5000})
+	first := overviewGet(s, "4/0/0", "")
+	etag := first.Header().Get("ETag")
+	if w := overviewGet(s, "4/0/0", etag); w.Code != http.StatusNotModified {
+		t.Fatalf("unchanged tile = %d", w.Code)
+	}
+
+	// A change elsewhere advances the revision, but keeps the tile.
+	s.setCellFlagged(ChunkID{X: 5000}, 9, 11, 1, &map[ChunkID][]*pb.FlagPlacement{})
+	s.broadcastOverview()
+	w := overviewGet(s, "4/0/0", etag)
+	if w.Code != http.StatusNotModified || w.Header().Get("X-Overview-Revision") != strconv.FormatUint(s.overviewRevision, 10) {
+		t.Fatalf("status %d at revision %s, want 304 at %d", w.Code, w.Header().Get("X-Overview-Revision"), s.overviewRevision)
+	}
+
+	for cell := range uint32(2048) {
+		s.setCellFlagged(cid, cell, 11, 1, &map[ChunkID][]*pb.FlagPlacement{})
+	}
+	s.broadcastOverview()
+	if w := overviewGet(s, "4/0/0", etag); w.Code != http.StatusOK {
+		t.Fatalf("changed tile = %d", w.Code)
+	}
+}
+
+func TestOverviewChangeDuringBuildIsNotCached(t *testing.T) {
+	cid := ChunkID{}
+	s := overviewTestServer(cid)
+	id := overviewTileOf(cid, 3)
+	reservation := s.overviewCache.reserve(id)
 	s.overviewDirty[cid] = struct{}{}
-	dirty, revision := s.refreshOverviewDirtyLocked()
-	if len(dirty) != 1 || dirty[0] != cid || revision <= previousRevision {
-		t.Fatalf("unexpected dirty refresh: dirty=%v revision=%d", dirty, revision)
-	}
-	for _, lod := range overviewGlobalLODs {
-		image := s.overviewImages[lod]
-		if image.Revision != revision {
-			t.Fatalf("LOD %d image revision is %d, want %d", lod, image.Revision, revision)
-		}
-	}
-	if s.overviewImages[8].Encoded != nil {
-		t.Fatal("dirty global image retained stale encoded snapshot")
+	s.refreshOverviewDirtyLocked()
+	s.overviewCache.fill(reservation, &staticFile{data: []byte("outdated")})
+	if s.overviewCache.get(id) != nil || s.overviewCache.bytes != 0 {
+		t.Fatal("a tile built from a previous world was cached")
 	}
 }
 
-func TestOverviewRequestUsesCoherentCachedSnapshot(t *testing.T) {
-	s := NewServer()
-	cid := ChunkID{X: 0, Y: 0}
-	s.chunks[cid] = overviewTestChunk(3)
+func TestOverviewCacheStaysWithinBudget(t *testing.T) {
+	c := &overviewCache{}
+	c.clear()
+	file := &staticFile{data: make([]byte, overviewCacheMaxBytes/4)}
+	for x := range int64(6) {
+		c.fill(c.reserve(overviewTileID{x: x}), file)
+		c.get(overviewTileID{x: 0})
+	}
+	if c.bytes > overviewCacheMaxBytes || len(c.entries) != 4 || c.lru.Len() != 4 {
+		t.Fatalf("%d bytes in %d entries", c.bytes, len(c.entries))
+	}
+	if c.get(overviewTileID{x: 0}) == nil || c.get(overviewTileID{x: 1}) != nil {
+		t.Fatal("eviction ignored recent use")
+	}
+}
+
+func TestOverviewStopsWaitingForAbortedRequests(t *testing.T) {
+	s := overviewTestServer(ChunkID{})
+	s.overviewBuild <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := s.overviewTileFile(ctx, overviewTileID{}); err == nil {
+		t.Fatal("aborted request was rendered")
+	}
+}
+
+func TestOverviewIncrementalUpdatesMatchRebuild(t *testing.T) {
+	chunks := []ChunkID{{0, 0}, {1, 0}, {-40, 9}, {700, -3000}}
+	s := overviewTestServer(chunks...)
+	for i, cid := range chunks {
+		for cell := range uint32(300 * (i + 1)) {
+			s.setCellFlagged(cid, cell, 11+cell%8, 1, &map[ChunkID][]*pb.FlagPlacement{})
+		}
+	}
+	delete(s.chunks, chunks[1])
+	delete(s.flags, chunks[1])
+	s.overviewDirty[chunks[1]] = struct{}{}
+	s.refreshOverviewDirtyLocked()
+	got, sums := s.overviewChunks, s.overviewSums
 	s.rebuildOverviewLocked()
-	player := &Player{ID: 1, Send: make(chan []byte, 2), done: make(chan struct{})}
-	s.players[1] = map[*Player]struct{}{player: {}}
-
-	s.handleOverviewRequest(player, &pb.OverviewRequest{Lod: 8, Global: true, Subscribe: true})
-	msg := decodePBMsg(t, <-player.Send)
-	snapshot := msg.GetOverviewSnapshot()
-	if snapshot == nil || snapshot.Unchanged || len(snapshot.Pixels) == 0 {
-		t.Fatalf("unexpected overview snapshot: %#v", snapshot)
+	if len(got) != len(s.overviewChunks) {
+		t.Fatalf("%d chunks, want %d", len(got), len(s.overviewChunks))
 	}
-	if got, want := len(snapshot.Pixels), snapshot.GetWidthChunks()*snapshot.GetHeightChunks()*64; uint32(got) != want {
-		t.Fatalf("snapshot pixels=%d, want=%d", got, want)
-	}
-	if sub := s.overviewSubs[player][8]; !sub.Ready {
-		t.Fatal("overview subscription did not become ready after snapshot enqueue")
-	}
-
-	s.handleOverviewRequest(player, &pb.OverviewRequest{
-		Lod: 8, Global: true, KnownRevision: snapshot.Revision, Subscribe: true,
-	})
-	unchanged := decodePBMsg(t, <-player.Send).GetOverviewSnapshot()
-	if unchanged == nil || !unchanged.Unchanged || len(unchanged.Pixels) != 0 {
-		t.Fatalf("unexpected unchanged response: %#v", unchanged)
-	}
-}
-
-func TestOverviewPrefetchDoesNotKeepSubscription(t *testing.T) {
-	s := NewServer()
-	s.chunks[ChunkID{}] = overviewTestChunk(1)
-	s.rebuildOverviewLocked()
-	player := &Player{ID: 1, Send: make(chan []byte, 1), done: make(chan struct{})}
-	s.handleOverviewRequest(player, &pb.OverviewRequest{Lod: 8, Global: true})
-	if snapshot := decodePBMsg(t, <-player.Send).GetOverviewSnapshot(); snapshot == nil || len(snapshot.Pixels) == 0 {
-		t.Fatalf("unexpected prefetch snapshot: %#v", snapshot)
-	}
-	if _, exists := s.overviewSubs[player]; exists {
-		t.Fatal("one-shot prefetch retained a live subscription")
-	}
-}
-
-func TestOverviewPatchUsesRequestedLOD(t *testing.T) {
-	s := NewServer()
-	cid := ChunkID{X: 2, Y: 5}
-	s.chunks[cid] = overviewTestChunk(6)
-	s.rebuildOverviewLocked()
-	s.chunks[cid][10] ^= 1 << 3
-	s.overviewDirty[cid] = struct{}{}
-	dirty, revision := s.refreshOverviewDirtyLocked()
-
-	for _, lod := range []uint32{8, 12, 16, 32, 64} {
-		msg := s.overviewPatchLocked(lod, overviewSubscription{Global: true}, dirty, revision)
-		if msg == nil {
-			t.Fatalf("missing LOD %d patch", lod)
+	for cid, chunk := range s.overviewChunks {
+		if *got[cid] != *chunk {
+			t.Errorf("chunk %v differs from a rebuild", cid)
 		}
-		patch := msg.GetOverviewPatch()
-		if len(patch.Tiles) != 1 || len(patch.Tiles[0].Data) != int(lod*lod) {
-			t.Fatalf("LOD %d patch has wrong shape: %#v", lod, patch.Tiles)
+	}
+	for i := range sums {
+		if len(sums[i]) != len(s.overviewSums[i]) {
+			t.Errorf("sums %d: %d entries, want %d", i, len(sums[i]), len(s.overviewSums[i]))
+		}
+		for id, sum := range s.overviewSums[i] {
+			if sums[i][id] != sum {
+				t.Errorf("sum %d %v = %v, want %v", i, id, sums[i][id], sum)
+			}
 		}
 	}
 }
 
-func BenchmarkOverviewPyramidTile(b *testing.B) {
-	s := NewServer()
-	cid := ChunkID{X: 7, Y: -3}
-	s.chunks[cid] = overviewTestChunk(4)
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = s.computeOverviewTile(cid)
+func overviewSubscriber(s *Server, regions ...*pb.OverviewRegion) *Player {
+	p := &Player{Send: make(chan []byte, 16), done: make(chan struct{})}
+	s.handleOverviewSubscribe(p, &pb.OverviewSubscribe{Id: 7, Regions: regions})
+	return p
+}
+
+func TestOverviewPatchesFollowSubscribedRegions(t *testing.T) {
+	cid := ChunkID{X: -2, Y: 3}
+	s := overviewTestServer(cid)
+	near := &pb.OverviewRegion{Level: 3, X: -1, Y: 0, Width: 2, Height: 2}
+	coarse := &pb.OverviewRegion{Level: 8, X: -1, Y: 0, Width: 1, Height: 1}
+	a, b := overviewSubscriber(s, near, coarse), overviewSubscriber(s, near)
+	outside := overviewSubscriber(s, &pb.OverviewRegion{Level: 3, X: 5, Y: 5, Width: 1, Height: 1})
+	for _, p := range []*Player{a, b, outside} {
+		ack := decodePBMsg(t, <-p.Send).GetOverviewSubscribed()
+		if ack == nil || ack.Id != 7 || ack.Revision != s.overviewRevision {
+			t.Fatalf("subscription reply %v", ack)
+		}
+	}
+	s.setCellFlagged(cid, 5, 11, 2, &map[ChunkID][]*pb.FlagPlacement{})
+	s.setCellFlagged(ChunkID{X: -1, Y: 3}, 5, 11, 2, &map[ChunkID][]*pb.FlagPlacement{})
+	s.broadcastOverview()
+	if len(a.Send) != 2 || len(b.Send) != 1 || len(outside.Send) != 0 {
+		t.Fatalf("patches sent: %d, %d, %d", len(a.Send), len(b.Send), len(outside.Send))
+	}
+	for len(a.Send) > 0 {
+		patch := decodePBMsg(t, <-a.Send).GetOverviewPatch()
+		want := map[uint32]int{3: 2, 8: 1}[patch.Level]
+		if patch.Revision != s.overviewRevision || len(patch.Blocks) != want {
+			t.Fatalf("level %d patch has %d blocks at revision %d", patch.Level, len(patch.Blocks), patch.Revision)
+		}
+		for _, block := range patch.Blocks {
+			if !bytes.Equal(block.Pixels, s.overviewBlockLocked(int(patch.Level), ChunkID{int64(block.X), int64(block.Y)})) {
+				t.Fatal("patch differs from the world")
+			}
+		}
+	}
+
+	s.handleOverviewSubscribe(b, &pb.OverviewSubscribe{})
+	if _, subscribed := s.overviewSubs[b]; subscribed {
+		t.Fatal("empty subscription kept a player subscribed")
+	}
+	for _, bad := range []*pb.OverviewRegion{
+		{Level: overviewMaxLevel + 1, Width: 1, Height: 1}, {Width: 1}, {Width: maxOverviewRegionSide + 1, Height: 1},
+	} {
+		if p := overviewSubscriber(s, bad); len(p.Send) != 0 || s.overviewSubs[p] != nil {
+			t.Fatalf("accepted region %v", bad)
+		}
 	}
 }
 
-func BenchmarkOverviewRegionLOD8(b *testing.B) {
-	s := NewServer()
-	for y := int64(0); y < 100; y++ {
-		for x := int64(0); x < 100; x++ {
-			cid := ChunkID{X: x, Y: y}
-			s.chunks[cid] = overviewTestChunk(uint32(x + y))
-			s.overviewTiles[cid] = s.computeOverviewTile(cid)
+func TestOverviewAveragesColor(t *testing.T) {
+	checkers := make([]byte, ChunkSize*ChunkSize)
+	bottomEdge := bytes.Repeat([]byte{mmEmpty0}, ChunkSize*ChunkSize)
+	for i := range checkers {
+		checkers[i] = byte((i/ChunkSize + i) & 1)
+		if i/ChunkSize >= 60 {
+			bottomEdge[i] = mmMine
 		}
 	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = s.assembleOverviewRegionLocked(8, 0, 0, 100, 100)
+	chunk := newOverviewChunk(checkers)
+	want := halveOverview(checkers)[0]
+	if c := overviewPaletteRGB[want]; c[0] < 100 || c[0] > 0xc0 {
+		t.Fatalf("mixed cells average to %v", c)
 	}
+	for _, side := range []int{1, 2, 4, 8, 16} {
+		for _, index := range chunk.pixels(side) {
+			if index != want {
+				t.Fatalf("side %d: equal mixtures differ", side)
+			}
+		}
+	}
+	edge := newOverviewChunk(bottomEdge).pixels(16)
+	if edge[0] != mmEmpty0 || edge[255] != mmMine {
+		t.Fatal("uniform blocks changed color")
+	}
+}
+
+func overviewBenchWorld(chunks int) *Server {
+	s := NewServer()
+	for i := range chunks {
+		s.setOverviewChunkLocked(ChunkID{X: int64(i%1174) - 587, Y: int64(i*79%4445) - 2222}, &overviewChunk{mean: [3]uint8{220, 220, 220}})
+	}
+	return s
+}
+
+func BenchmarkOverviewTile(b *testing.B) {
+	s := overviewBenchWorld(55000)
+	dense := NewServer()
+	for i := range int64(65536) {
+		dense.setOverviewChunkLocked(ChunkID{X: i % 256, Y: i / 256}, &overviewChunk{side1: [1]byte{byte(i % 200)}})
+	}
+	run := func(name string, s *Server, id overviewTileID) {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				s.overviewCache.clear()
+				if _, _, err := s.overviewTileFile(context.Background(), id); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	run("sparse-level5", s, overviewTileID{level: 5})
+	run("sparse-level11", s, overviewTileID{level: 11})
+	run("dense-level6", dense, overviewTileID{level: 6})
+	run("unexplored-level6", s, overviewTileID{6, 1000, 1000})
+	cells := NewServer()
+	for i := range int64(64) {
+		cells.chunks[ChunkID{X: i % 8, Y: i / 8}] = overviewTestChunk(uint32(i))
+	}
+	cells.rebuildOverviewLocked()
+	run("cells-level0", cells, overviewTileID{})
+	run("cells-level1", cells, overviewTileID{level: 1})
 }

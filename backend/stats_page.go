@@ -163,35 +163,41 @@ func (s *Server) snapshotStats() (statsPageData, *image.Paletted) {
 	return d, worldMap
 }
 
-// statsWorldMapLocked copies the most detailed global overview image that
-// fits statsMapMaxSide, falling back to the coarsest one.
-// Caller must hold s.stateMu.
+// statsWorldMapLocked draws the explored world at the most detailed overview
+// level that fits statsMapMaxSide, or at one pixel per chunk if none does and
+// that is affordable. Caller must hold s.stateMu.
 func (s *Server) statsWorldMapLocked() *image.Paletted {
-	var chosen *overviewImage
-	var chosenLOD int
-	for _, lod := range overviewGlobalLODs {
-		img := s.overviewImages[lod]
-		if img == nil {
-			continue
-		}
-		fits := img.WidthChunks*int(lod) <= statsMapMaxSide && img.HeightChunks*int(lod) <= statsMapMaxSide
-		if chosen == nil || fits {
-			chosen, chosenLOD = img, int(lod)
-		}
-	}
-	if chosen == nil {
+	const margin, maxPixels = 8, 8 << 20
+	if len(s.overviewChunks) == 0 {
 		return nil
 	}
-	w, h := chosen.WidthChunks*chosenLOD, chosen.HeightChunks*chosenLOD
-	if len(chosen.Pixels) != w*h {
-		return nil
+	lo, hi := ChunkID{math.MaxInt64, math.MaxInt64}, ChunkID{math.MinInt64, math.MinInt64}
+	for cid := range s.overviewChunks {
+		lo = ChunkID{min(lo.X, cid.X-margin), min(lo.Y, cid.Y-margin)}
+		hi = ChunkID{max(hi.X, cid.X+margin), max(hi.Y, cid.Y+margin)}
 	}
-	return &image.Paletted{
-		Pix:     slices.Clone(chosen.Pixels),
-		Stride:  w,
-		Rect:    image.Rect(0, 0, w, h),
-		Palette: overviewColorPalette,
+	var from ChunkID
+	var side, width, height int
+	level := 3
+	for ; ; level++ {
+		to := overviewBlockOf(hi, level)
+		from, side = overviewBlockOf(lo, level), overviewBlockSide(level)
+		width, height = int(to.X-from.X+1)*side, int(to.Y-from.Y+1)*side
+		if max(width, height) <= statsMapMaxSide || level == overviewMaxLevel ||
+			level >= overviewChunkLevel && width <= maxPixels/height {
+			break
+		}
 	}
+	img := image.NewPaletted(image.Rect(0, 0, width, height), overviewColorPalette)
+	for cid := range s.overviewChunks {
+		id := overviewBlockOf(cid, level)
+		x, y := int(id.X-from.X)*side, int(id.Y-from.Y)*side
+		pixels := s.overviewBlockLocked(level, id)
+		for row := range side {
+			copy(img.Pix[(y+row)*width+x:], pixels[row*side:(row+1)*side])
+		}
+	}
+	return img
 }
 
 func formatThousands(v any) string {

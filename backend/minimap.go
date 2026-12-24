@@ -335,14 +335,12 @@ func (s *Server) computeTileDataAtResolution(cid ChunkID, res uint32) []byte {
 // minimapOnReveal / minimapOnFlag are called from the reveal/flag logic under
 // stateMu write-lock.
 func (s *Server) minimapOnReveal(cid ChunkID, cell uint32) {
-	s.invalidateOverviewDetailLocked(cid)
 	s.updateMinimapCache16Cell(cid, cell)
 	s.overviewDirty[cid] = struct{}{}
 	s.minimapMarkDirty(cid, cell)
 }
 
 func (s *Server) minimapOnFlag(cid ChunkID, cell uint32) {
-	s.invalidateOverviewDetailLocked(cid)
 	s.updateMinimapCache16Cell(cid, cell)
 	s.overviewDirty[cid] = struct{}{}
 	s.minimapMarkDirty(cid, cell)

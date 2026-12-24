@@ -29,12 +29,12 @@ func TestWorldMemory(t *testing.T) {
 	snapshot := s.captureSnapshotData()
 	copyTime := time.Since(started)
 	runtime.ReadMemStats(&after)
-	t.Logf("chunks=%d revealed=%d overview_tiles=%d load=%v heap=%.2f MiB snapshot_copy=%v snapshot_alloc=%.2f MiB", len(s.chunks), s.totalRevealed, len(s.overviewTiles), loadTime, float64(before.HeapAlloc)/(1<<20), copyTime, float64(after.TotalAlloc-before.TotalAlloc)/(1<<20))
+	t.Logf("chunks=%d revealed=%d overview_chunks=%d load=%v heap=%.2f MiB snapshot_copy=%v snapshot_alloc=%.2f MiB", len(s.chunks), s.totalRevealed, len(s.overviewChunks), loadTime, float64(before.HeapAlloc)/(1<<20), copyTime, float64(after.TotalAlloc-before.TotalAlloc)/(1<<20))
 	runtime.KeepAlive(snapshot)
 	runtime.KeepAlive(s)
 }
 
-func BenchmarkOverviewTile(b *testing.B) {
+func BenchmarkOverviewChunk(b *testing.B) {
 	s := NewServer()
 	cid := ChunkID{}
 	s.chunks[cid] = &ChunkBits{}
@@ -42,24 +42,8 @@ func BenchmarkOverviewTile(b *testing.B) {
 		s.chunks[cid][i] = ^uint64(0)
 	}
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		s.computeOverviewTile(cid)
-	}
-}
-
-func BenchmarkOverviewRegion(b *testing.B) {
-	s := NewServer()
-	for y := int64(0); y < 16; y++ {
-		for x := int64(0); x < 16; x++ {
-			s.chunks[ChunkID{X: x, Y: y}] = overviewTestChunk(uint32(x + y))
-		}
-	}
-	s.rebuildOverviewLocked()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		s.assembleOverviewRegionLocked(32, 0, 0, 16, 16)
+	for b.Loop() {
+		newOverviewChunk(s.computeFullTileData(cid))
 	}
 }
 
@@ -73,7 +57,7 @@ func BenchmarkOverviewFanout(b *testing.B) {
 			players := make([]*Player, viewers)
 			for i := range players {
 				players[i] = &Player{Send: make(chan []byte, 1), done: make(chan struct{})}
-				s.overviewSubs[players[i]] = map[uint32]overviewSubscription{8: {Global: true, Ready: true}}
+				s.overviewSubs[players[i]] = []overviewRegion{{level: 3, width: 1, height: 1}}
 			}
 			b.ReportAllocs()
 			b.ResetTimer()

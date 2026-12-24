@@ -4,7 +4,8 @@ import "math"
 
 const overviewColorBase = 20
 
-var overviewColorLevels = [...]uint8{0, 96, 144, 192, 224, 255}
+// Averages of board colors are light; these levels are spread accordingly.
+var overviewColorLevels = [...]uint8{40, 110, 155, 185, 210, 235}
 
 var overviewPaletteRGB = func() [256][3]uint8 {
 	palette := [256][3]uint8{
@@ -39,141 +40,102 @@ var overviewPaletteRGB = func() [256][3]uint8 {
 	return palette
 }()
 
-const overviewFilterGamma = 1.5
-
-var overviewToFilterSpace = func() [256]uint32 {
-	var table [256]uint32
+// overviewNearest maps colors, at 6 bits per channel, to the closest palette index.
+var overviewNearest = func() *[1 << 18]byte {
+	table := new([1 << 18]byte)
 	for i := range table {
-		value := math.Pow(float64(i)/255, overviewFilterGamma)
-		table[i] = uint32(math.Round(value * 4095))
+		r, g, b := i>>12<<2|2, i>>6&63<<2|2, i&63<<2|2
+		best := math.MaxInt
+		for index, c := range overviewPaletteRGB {
+			dr, dg, db := r-int(c[0]), g-int(c[1]), b-int(c[2])
+			if d := dr*dr + dg*dg + db*db; d < best {
+				best, table[i] = d, byte(index)
+			}
+		}
 	}
 	return table
 }()
 
-var overviewFromFilterSpace = func() [4096]uint8 {
-	var table [4096]uint8
-	for i := range table {
-		value := math.Pow(float64(i)/4095, 1/overviewFilterGamma)
-		table[i] = uint8(math.Round(value * 255))
+func nearestOverviewColor(r, g, b uint32) byte {
+	return overviewNearest[r>>2<<12|g>>2<<6|b>>2]
+}
+
+// exploredOverviewColor never returns the color of unexplored space, so that
+// sparsely explored chunks stay visible.
+func exploredOverviewColor(r, g, b uint32) byte {
+	index := nearestOverviewColor(r, g, b)
+	if overviewPaletteRGB[index] == overviewPaletteRGB[mmUnseen] {
+		return mmEmpty0
 	}
-	return table
+	return index
+}
+
+type overviewColorSum [3]uint32
+
+func (s *overviewColorSum) add(o overviewColorSum) {
+	s[0] += o[0]
+	s[1] += o[1]
+	s[2] += o[2]
+}
+
+// Plain sRGB averages, because that is how browsers scale images: the map
+// would change brightness between levels otherwise.
+func (s overviewColorSum) mean(cells uint32) (r, g, b uint32) {
+	return (s[0] + cells/2) / cells, (s[1] + cells/2) / cells, (s[2] + cells/2) / cells
+}
+
+var overviewPaletteSums = func() (sums [256]overviewColorSum) {
+	for i, c := range overviewPaletteRGB {
+		sums[i] = overviewColorSum{uint32(c[0]), uint32(c[1]), uint32(c[2])}
+	}
+	return
 }()
 
-func nearestOverviewLevel(value uint8) int {
-	best := 0
-	bestDistance := 256
-	for i, level := range overviewColorLevels {
-		distance := int(value) - int(level)
-		if distance < 0 {
-			distance = -distance
-		}
-		if distance < bestDistance {
-			best = i
-			bestDistance = distance
-		}
+// newOverviewChunk averages a chunk's cells once and derives every coarser
+// size from the exact sums.
+func newOverviewChunk(full []byte) *overviewChunk {
+	const side = 16
+	var sums [side * side]overviewColorSum
+	for i, index := range full {
+		sums[i/ChunkSize/4*side+i%ChunkSize/4].add(overviewPaletteSums[index])
 	}
-	return best
+	chunk := &overviewChunk{}
+	cells := uint32(16)
+	for n := side; ; n /= 2 {
+		out := chunk.pixels(n)
+		for i := range out {
+			out[i] = nearestOverviewColor(sums[i].mean(cells))
+		}
+		if n == 1 {
+			break
+		}
+		for i := range n * n / 4 {
+			x, y := i%(n/2)*2, i/(n/2)*2
+			sum := sums[y*n+x]
+			sum.add(sums[y*n+x+1])
+			sum.add(sums[(y+1)*n+x])
+			sum.add(sums[(y+1)*n+x+1])
+			sums[i] = sum
+		}
+		cells *= 4
+	}
+	r, g, b := sums[0].mean(cells)
+	chunk.mean = [3]uint8{uint8(r), uint8(g), uint8(b)}
+	chunk.side1[0] = exploredOverviewColor(r, g, b)
+	return chunk
 }
 
-var overviewNearestLevel = func() [256]int {
-	var levels [256]int
-	for value := range levels {
-		levels[value] = nearestOverviewLevel(uint8(value))
+// halveOverview renders a chunk at half resolution, for level 1.
+func halveOverview(full []byte) []byte {
+	const side = ChunkSize / 2
+	out := make([]byte, side*side)
+	for i := range out {
+		at := i/side*2*ChunkSize + i%side*2
+		sum := overviewPaletteSums[full[at]]
+		sum.add(overviewPaletteSums[full[at+1]])
+		sum.add(overviewPaletteSums[full[at+ChunkSize]])
+		sum.add(overviewPaletteSums[full[at+ChunkSize+1]])
+		out[i] = nearestOverviewColor(sum.mean(4))
 	}
-	return levels
-}()
-
-func quantizeOverviewColor(red, green, blue uint8) byte {
-	r := overviewNearestLevel[red]
-	g := overviewNearestLevel[green]
-	b := overviewNearestLevel[blue]
-	return byte(overviewColorBase + r*36 + g*6 + b)
-}
-
-func downsampleOverviewColor(full []byte, lod int) []byte {
-	if ChunkSize%lod != 0 {
-		return downsampleOverviewColorArea(full, lod)
-	}
-	block := ChunkSize / lod
-	output := make([]byte, lod*lod)
-	for y := 0; y < lod; y++ {
-		for x := 0; x < lod; x++ {
-			first := full[(y*block)*ChunkSize+x*block]
-			uniform := true
-			var red, green, blue uint32
-			for dy := 0; dy < block; dy++ {
-				base := (y*block+dy)*ChunkSize + x*block
-				for dx := 0; dx < block; dx++ {
-					index := full[base+dx]
-					uniform = uniform && index == first
-					color := overviewPaletteRGB[index]
-					red += overviewToFilterSpace[color[0]]
-					green += overviewToFilterSpace[color[1]]
-					blue += overviewToFilterSpace[color[2]]
-				}
-			}
-			if uniform {
-				output[y*lod+x] = first
-				continue
-			}
-			count := uint32(block * block)
-			output[y*lod+x] = quantizeOverviewColor(
-				overviewFromFilterSpace[red/count],
-				overviewFromFilterSpace[green/count],
-				overviewFromFilterSpace[blue/count],
-			)
-		}
-	}
-	return output
-}
-
-func downsampleOverviewColorArea(full []byte, lod int) []byte {
-	output := make([]byte, lod*lod)
-	for y := 0; y < lod; y++ {
-		y0, y1 := y*ChunkSize, (y+1)*ChunkSize
-		for x := 0; x < lod; x++ {
-			x0, x1 := x*ChunkSize, (x+1)*ChunkSize
-			first := full[(y0/lod)*ChunkSize+x0/lod]
-			uniform := true
-			var red, green, blue uint64
-			for sy := y0 / lod; sy < (y1+lod-1)/lod; sy++ {
-				yLower, yUpper := sy*lod, (sy+1)*lod
-				if yLower < y0 {
-					yLower = y0
-				}
-				if yUpper > y1 {
-					yUpper = y1
-				}
-				yWeight := yUpper - yLower
-				for sx := x0 / lod; sx < (x1+lod-1)/lod; sx++ {
-					xLower, xUpper := sx*lod, (sx+1)*lod
-					if xLower < x0 {
-						xLower = x0
-					}
-					if xUpper > x1 {
-						xUpper = x1
-					}
-					xWeight := xUpper - xLower
-					index := full[sy*ChunkSize+sx]
-					uniform = uniform && index == first
-					weight := uint64(xWeight * yWeight)
-					color := overviewPaletteRGB[index]
-					red += uint64(overviewToFilterSpace[color[0]]) * weight
-					green += uint64(overviewToFilterSpace[color[1]]) * weight
-					blue += uint64(overviewToFilterSpace[color[2]]) * weight
-				}
-			}
-			if uniform {
-				output[y*lod+x] = first
-				continue
-			}
-			const totalWeight = ChunkSize * ChunkSize
-			output[y*lod+x] = quantizeOverviewColor(
-				overviewFromFilterSpace[red/totalWeight],
-				overviewFromFilterSpace[green/totalWeight],
-				overviewFromFilterSpace[blue/totalWeight],
-			)
-		}
-	}
-	return output
+	return out
 }

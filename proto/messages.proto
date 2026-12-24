@@ -308,11 +308,14 @@ message Msg {
     TileDelta minimapTileDelta = 16;
     FullTileBatch minimapFullTileBatch = 29;
 
-    // Coherent minimap overview images
-    OverviewRequest overviewRequest = 30;
-    OverviewRelease overviewRelease = 31;
-    OverviewSnapshot overviewSnapshot = 32;
+    // Live updates for the overview tiles served at /overview/{level}/{x}/{y}
     OverviewPatch overviewPatch = 33;
+    OverviewSubscribe overviewSubscribe = 35;
+    OverviewSubscribed overviewSubscribed = 36;
+
+    // Sent only by, and to, clients that predate overview tiles
+    OverviewRequest overviewRequest = 30;
+    OverviewSnapshot overviewSnapshot = 32;
 
     Banned banned = 34;
   }
@@ -361,41 +364,41 @@ message TileDelta {
   uint32 resolution = 4; // 16, 32, or 64 pixels per tile
 }
 
-message OverviewRequest {
-  uint32 lod = 1; // pixels per 64x64 chunk: 1, 2, 4, 8, 12, 16, 32, or 64
-  sint32 origin_x = 2;
-  sint32 origin_y = 3;
-  uint32 width_chunks = 4;
-  uint32 height_chunks = 5;
-  bool global = 6;
-  uint64 known_revision = 7;
-  bool subscribe = 8;
-  uint32 request_id = 9;
-  bool replace_subscription = 10;
+message OverviewRegion {
+  uint32 level = 1; // a pixel spans 2^level cells
+  sint32 x = 2;     // in 256x256 px tiles of that level
+  sint32 y = 3;
+  uint32 width = 4;
+  uint32 height = 5;
 }
 
-message OverviewRelease {}
-
-message OverviewSnapshot {
-  uint32 lod = 1;
-  sint32 origin_x = 2;
-  sint32 origin_y = 3;
-  uint32 width_chunks = 4;
-  uint32 height_chunks = 5;
-  uint64 revision = 6;
-  bytes pixels = 7; // dense row-major indexed-color image
-  bool global = 8;
-  bool unchanged = 9;
-  uint32 request_id = 10;
+// Client → Server: replaces the regions to patch; none unsubscribes
+message OverviewSubscribe {
+  uint32 id = 1;
+  repeated OverviewRegion regions = 2;
 }
 
-message OverviewTileUpdate {
-  TileRef tile = 1;
-  bytes data = 2; // lod*lod palette indices
+// Server → Client: every change after this revision will be patched
+message OverviewSubscribed {
+  uint32 id = 1;
+  uint64 revision = 2;
+}
+
+message OverviewBlock {
+  sint32 x = 1; // in blocks: chunks up to level 6, pixels above
+  sint32 y = 2;
+  bytes pixels = 3; // square of palette indices; empty if unexplored
 }
 
 message OverviewPatch {
-  uint32 lod = 1;
+  uint32 level = 1;
   uint64 revision = 2;
-  repeated OverviewTileUpdate tiles = 3;
+  repeated OverviewBlock blocks = 3;
+}
+
+message OverviewRequest { uint32 request_id = 9; }
+
+message OverviewSnapshot {
+  bool unchanged = 9;
+  uint32 request_id = 10;
 }

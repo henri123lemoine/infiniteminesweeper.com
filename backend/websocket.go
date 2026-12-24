@@ -639,11 +639,14 @@ func (s *Server) readPump(player *Player) {
 		case *pb.Msg_CellOwnerRequest:
 			s.handleCellOwnerRequest(player.ID, t.CellOwnerRequest)
 
-		case *pb.Msg_OverviewRequest:
-			s.handleOverviewRequest(player, t.OverviewRequest)
+		case *pb.Msg_OverviewSubscribe:
+			s.handleOverviewSubscribe(player, t.OverviewSubscribe)
 
-		case *pb.Msg_OverviewRelease:
-			s.releaseOverview(player)
+		case *pb.Msg_OverviewRequest:
+			// Tabs opened before tiles existed reconnect in a loop if unanswered.
+			sendOverview(player, mustProto(&pb.Msg{Payload: &pb.Msg_OverviewSnapshot{OverviewSnapshot: &pb.OverviewSnapshot{
+				Unchanged: true, RequestId: t.OverviewRequest.RequestId,
+			}}}))
 
 		case *pb.Msg_Reveal:
 			// FSM: Only PLAYER state can send Reveal messages
