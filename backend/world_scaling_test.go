@@ -54,41 +54,6 @@ func TestSnapshotFlagsStayImmutableAcrossWrites(t *testing.T) {
 	}
 }
 
-func TestOverviewDetailEvictionAndInvalidation(t *testing.T) {
-	s := NewServer()
-	for x := 0; x <= overviewDetailCacheMaxEntries; x++ {
-		s.chunks[ChunkID{X: int64(x)}] = overviewTestChunk(uint32(x))
-	}
-	for x := 0; x < overviewDetailCacheMaxEntries; x++ {
-		s.overviewPixelsLocked(ChunkID{X: int64(x)}, 32)
-	}
-	cid := ChunkID{}
-	before := append([]byte(nil), s.overviewPixelsLocked(cid, 64)...)
-	s.overviewPixelsLocked(ChunkID{X: overviewDetailCacheMaxEntries}, 32)
-	if len(s.overviewDetails) != overviewDetailCacheMaxEntries || s.overviewDetailLRU.Len() != overviewDetailCacheMaxEntries {
-		t.Fatal("detailed tile cache exceeded its cap")
-	}
-	if s.overviewDetails[cid] == nil || s.overviewDetails[ChunkID{X: 1}] != nil {
-		t.Fatal("eviction did not preserve the recently used tile")
-	}
-	s.setCellFlagged(cid, 5, 1, 2, &map[ChunkID][]*pb.FlagPlacement{})
-	if bytes.Equal(before, s.overviewPixelsLocked(cid, 64)) {
-		t.Fatal("flagging retained stale detailed pixels")
-	}
-	s.setCellRevealed(cid, 7, 1, &map[ChunkID]*pb.RevealedCells{})
-	s.refreshOverviewDirtyLocked()
-	full := s.computeFullTileData(cid)
-	for _, lod := range []uint32{1, 2, 4, 8, 12, 16, 32, 64} {
-		want := full
-		if lod != 64 {
-			want = downsampleOverviewColor(full, int(lod))
-		}
-		if !bytes.Equal(s.overviewPixelsLocked(cid, lod), want) {
-			t.Fatalf("LOD %d changed pixels after eviction or mutation", lod)
-		}
-	}
-}
-
 func TestFullTileMatchesCellPalette(t *testing.T) {
 	s := NewServer()
 	for _, cid := range []ChunkID{{}, {X: -2, Y: -3}, {X: 7, Y: 4}} {
@@ -111,47 +76,6 @@ func TestFullTileMatchesCellPalette(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-func TestOverviewFanoutSharesWireDataAndFiltersRegions(t *testing.T) {
-	s := NewServer()
-	cid := ChunkID{X: -2, Y: 3}
-	s.chunks[cid] = overviewTestChunk(1)
-	s.rebuildOverviewLocked()
-	players := make([]*Player, 20)
-	for i := range players {
-		p := &Player{Send: make(chan []byte, 2), done: make(chan struct{})}
-		players[i] = p
-		s.overviewSubs[p] = map[uint32]overviewSubscription{8: {Global: true, Ready: true}}
-	}
-	outside := &Player{Send: make(chan []byte, 2), done: make(chan struct{})}
-	s.overviewSubs[outside] = map[uint32]overviewSubscription{8: {OriginX: 100, WidthChunks: 1, HeightChunks: 1, Ready: true}}
-	pending := &Player{Send: make(chan []byte, 2), done: make(chan struct{})}
-	s.overviewSubs[pending] = map[uint32]overviewSubscription{8: {Global: true}}
-	s.overviewDirty[cid] = struct{}{}
-	s.broadcastOverview()
-	var shared []byte
-	for _, p := range players {
-		data := <-p.Send
-		if shared == nil {
-			shared = data
-		} else if &shared[0] != &data[0] {
-			t.Fatal("identical subscriptions did not share encoded data")
-		}
-		patch := decodePBMsg(t, data).GetOverviewPatch()
-		if patch == nil || len(patch.Tiles) != 1 || patch.Tiles[0].Tile.X != int32(cid.X) {
-			t.Fatal("subscriber received incorrect patch")
-		}
-	}
-	if len(outside.Send) != 0 || len(pending.Send) != 0 {
-		t.Fatal("patch sent outside a region or before its initial snapshot")
-	}
-	if _, ok := s.overviewSubs[pending][8].Pending[cid]; !ok {
-		t.Fatal("in-flight snapshot lost its pending update")
-	}
-	if s.overviewPatchBytes != uint64(len(players)*64) || s.overviewWireBytes != uint64(len(players)*len(shared)) {
-		t.Fatal("fanout metrics did not account for every recipient")
 	}
 }
 

@@ -51,6 +51,11 @@ Server-authoritative real-time multiplayer using WebSockets with single-mutex st
 - S3 (production) or local disk storage
 - Recovery: Load snapshot → Replay WAL → Rebuild state
 
+**overview.go**, **overview_tiles.go** - Full-screen map
+
+- Tile pyramid kept current per changed chunk; served as PNG over HTTP, patched over WebSocket
+- Color palette (`overview_palette.go`) must match `frontend/src/useGameState.js`
+
 **purge.go** - Offline cleanup of banned players (`run-app purge`)
 
 - Dry run by default; `-apply` writes `snapshot.purged.gob.gz` next to the input and never overwrites it

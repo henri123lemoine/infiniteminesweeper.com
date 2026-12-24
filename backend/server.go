@@ -1,7 +1,6 @@
 package main
 
 import (
-	"container/list"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -139,24 +138,23 @@ type Server struct {
 
 	// Minimap streaming state. One tile per chunk (palette computed on demand
 	// from authoritative world state rather than cached per-resolution).
-	minimapTiles       map[ChunkID]*MinimapTile        // per-chunk dirty bitset + version
-	minimapSubs        map[ChunkID]map[uint32]struct{} // per-tile subscriber sets
-	minimapPlayerRes   map[uint32]uint32               // player resolution preferences (player ID -> resolution)
-	minimapSubCount    map[uint32]int                  // per-player minimap subscription count (for cap enforcement)
-	minimapDirtyTiles  map[ChunkID]struct{}            // tiles with pending dirties
-	minimapCache16     map[ChunkID][]byte              // precomputed 16×16 overview tiles
-	overviewSlots      chan struct{}
-	overviewTiles      map[ChunkID]*overviewTile
-	overviewDetails    map[ChunkID]*list.Element
-	overviewDetailLRU  list.List
-	overviewImages     map[uint32]*overviewImage
-	overviewDirty      map[ChunkID]struct{}
-	overviewSubs       map[*Player]map[uint32]overviewSubscription
-	overviewRevision   uint64
-	overviewRequests   uint64
-	overviewSnapBytes  uint64
-	overviewPatchBytes uint64
-	overviewWireBytes  uint64
+	minimapTiles      map[ChunkID]*MinimapTile        // per-chunk dirty bitset + version
+	minimapSubs       map[ChunkID]map[uint32]struct{} // per-tile subscriber sets
+	minimapPlayerRes  map[uint32]uint32               // player resolution preferences (player ID -> resolution)
+	minimapSubCount   map[uint32]int                  // per-player minimap subscription count (for cap enforcement)
+	minimapDirtyTiles map[ChunkID]struct{}            // tiles with pending dirties
+	minimapCache16    map[ChunkID][]byte              // precomputed 16×16 overview tiles
+
+	overviewChunks   map[ChunkID]*overviewChunk
+	overviewSums     [overviewTopLevel - overviewChunkLevel]map[ChunkID]overviewSum
+	overviewDirty    map[ChunkID]struct{}
+	overviewSubs     map[*Player][]overviewRegion
+	overviewRevision uint64
+	overviewCache    overviewCache
+	overviewBuild    chan struct{} // held while rendering a tile
+
+	overviewTileRequests   atomic.Uint64
+	overviewPatchWireBytes atomic.Uint64
 
 	statsPage statsPageCache
 
@@ -169,7 +167,7 @@ type Server struct {
 }
 
 func NewServer() *Server {
-	return &Server{
+	s := &Server{
 		secret:              []byte("minesweeper-secret-key"),
 		chunks:              make(map[ChunkID]*ChunkBits),
 		flags:               make(map[ChunkID]*chunkFlags),
@@ -232,13 +230,12 @@ func NewServer() *Server {
 		minimapSubCount:   make(map[uint32]int),
 		minimapDirtyTiles: make(map[ChunkID]struct{}),
 		minimapCache16:    make(map[ChunkID][]byte),
-		overviewSlots:     make(chan struct{}, 2),
-		overviewTiles:     make(map[ChunkID]*overviewTile),
-		overviewDetails:   make(map[ChunkID]*list.Element),
-		overviewImages:    make(map[uint32]*overviewImage),
 		overviewDirty:     make(map[ChunkID]struct{}),
-		overviewSubs:      make(map[*Player]map[uint32]overviewSubscription),
+		overviewSubs:      make(map[*Player][]overviewRegion),
+		overviewBuild:     make(chan struct{}, 1),
 	}
+	s.rebuildOverviewLocked()
+	return s
 }
 
 // generateSessionToken creates a new, cryptographically secure session token.

@@ -7,7 +7,7 @@ import React, {
 } from "react";
 import Minimap from "./Minimap.jsx";
 import OverviewMinimap from "./OverviewMinimap.jsx";
-import { overviewPreviewForView } from "./overviewGeometry.js";
+import { planTiles } from "./overviewGeometry.js";
 import { useGameState, CHUNK } from "./useGameState.js";
 import { CanvasRenderer } from "./CanvasRenderer.js";
 import FlagSelector from "./FlagSelector.jsx";
@@ -437,8 +437,6 @@ function App() {
     scorePopups,
     hintPopups,
     tick,
-    overviewTick,
-    overviewConnectionGeneration,
     setTick,
     seedCache,
     revealedCellsRef,
@@ -452,10 +450,7 @@ function App() {
     updateMinimapSubscriptions,
     clearMinimapSubscriptionsFor,
     minimapTilesRef,
-    overviewCacheRef,
-    overviewDiagnosticsRef,
-    requestOverview,
-    releaseOverview,
+    overviewTiles,
     handleVisibilityChange,
     serverSpawnRef,
     activePlayersRef,
@@ -597,31 +592,21 @@ function App() {
   const BASE_CELL_SIZE = 32;
   const CELL_SIZE = BASE_CELL_SIZE;
 
+  // Have the map ready by the time it is opened.
   useEffect(() => {
-    if (!overviewConnectionGeneration) return;
-    const width = Math.max(1, window.innerWidth);
-    const height = Math.max(1, window.innerHeight);
-    const gameWidth = containerRef.current?.clientWidth || width;
-    const gameHeight = containerRef.current?.clientHeight || height;
-    const gameZoom = zoomRef.current;
-    const centerX = (viewRef.current.x + gameWidth / 2 / gameZoom) / CELL_SIZE;
-    const centerY = (viewRef.current.y + gameHeight / 2 / gameZoom) / CELL_SIZE;
-    const preview = overviewPreviewForView(
-      { x: centerX - width / 4, y: centerY - height / 4, zoom: 2 },
-      width,
-      height
+    const { innerWidth: width, innerHeight: height } = window;
+    const center = (offset, side) =>
+      (offset + side / 2 / zoomRef.current) / CELL_SIZE - side / 4;
+    const { x, y } = viewRef.current;
+    overviewTiles.prefetch(
+      planTiles(
+        { x: center(x, width), y: center(y, height), zoom: 2 },
+        width,
+        height,
+        window.devicePixelRatio || 1
+      )
     );
-    requestOverview({
-      ...preview,
-      global: false,
-      subscribe: false,
-    });
-  }, [
-    CELL_SIZE,
-    overviewCacheRef,
-    overviewConnectionGeneration,
-    requestOverview,
-  ]);
+  }, [CELL_SIZE, connected, overviewTiles]);
 
   // Convert screen coordinates to world coordinates
   const screenToWorld = useCallback(
@@ -1322,13 +1307,7 @@ function App() {
             viewX={viewX}
             viewY={viewY}
             containerRef={containerRef}
-            mainViewMoveToken={mainViewMoveToken}
-            overviewCacheRef={overviewCacheRef}
-            overviewDiagnosticsRef={overviewDiagnosticsRef}
-            overviewTick={overviewTick}
-            overviewConnectionGeneration={overviewConnectionGeneration}
-            requestOverview={requestOverview}
-            releaseOverview={releaseOverview}
+            overviewTiles={overviewTiles}
             activePlayersRef={activePlayersRef}
             onNavigate={(wx, wy) => {
               navigateToWorld(wx, wy);
@@ -1526,13 +1505,7 @@ function App() {
                   viewX={viewX}
                   viewY={viewY}
                   containerRef={containerRef}
-                  mainViewMoveToken={mainViewMoveToken}
-                  overviewCacheRef={overviewCacheRef}
-                  overviewDiagnosticsRef={overviewDiagnosticsRef}
-                  overviewTick={overviewTick}
-                  overviewConnectionGeneration={overviewConnectionGeneration}
-                  requestOverview={requestOverview}
-                  releaseOverview={releaseOverview}
+                  overviewTiles={overviewTiles}
                   activePlayersRef={activePlayersRef}
                   onNavigate={(wx, wy) => {
                     navigateToWorld(wx, wy);
@@ -1728,7 +1701,9 @@ function App() {
               Art by Johara Goni
               <br />
               Contact:{" "}
-              <a href="mailto:henri123lemoine@gmail.com">henri123lemoine@gmail.com</a>
+              <a href="mailto:henri123lemoine@gmail.com">
+                henri123lemoine@gmail.com
+              </a>
             </div>
           </div>
         )}
@@ -1807,9 +1782,7 @@ function App() {
       </div>
 
       <Minimap
-        mode="hud"
         disabled={showMinimapOverlay}
-        CHUNK={CHUNK}
         CELL_SIZE={CELL_SIZE}
         MINIMAP_SIZE={MINIMAP_SIZE}
         zoom={zoom}

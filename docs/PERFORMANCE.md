@@ -43,12 +43,8 @@ protection against an arbitrarily large live world. Revisit it when resizing.
 - Share immutable flag slices with snapshots. Copy a chunk's flags on its next
   mutation, including WAL replay, while other mutable snapshot state is copied
   at capture time. The persisted format is unchanged.
-- Keep overview levels 1 through 16 warm. Cache levels 32 and 64 together in a
-  1,024-entry LRU, with at most 5 MiB of pixel data, invalidated on mutations.
-  Iterate revealed bits and reuse the mine bitmap when rendering tiles.
 - Build and compress overview patches once per matching subscription region and
-  resolution. Recipients share immutable wire buffers; snapshot catch-up still
-  respects subscription readiness.
+  resolution. Recipients share immutable wire buffers.
 
 ## Results
 
@@ -74,135 +70,54 @@ to 350 MiB after inspecting the live VM, which exposes about 459 MiB to Linux. A
 acknowledgement timing; it is not a latency percentile or a throughput test of
 successful new reveals. Do not extrapolate these numbers directly to production.
 
-## Minimap stall and zoom limits
+## Full-screen map
 
-A fresh, private production snapshot retrieved through Fly SFTP contained
-19,529 populated chunks and 30,726,954 revealed cells. Its padded extent was
-495 by 3,239 chunks. A global LOD 8 image would require 102,611,520 bytes
-(about 98 MiB), exceeding the 8 MiB server limit. Only the LOD 1 and 2 global
-images were available. The old server silently downgraded global requests to
-regional snapshots; the browser still treated the request as global and stopped
-requesting missing coverage after zooming out.
+The map is a pyramid of 256×256 px tiles. A pixel at level L averages 2^L × 2^L
+cells, for L from 0 to 11, so the zoom limit (1/2048) and panning don't depend
+on how far the world extends. Space without tiles is the grey of unexplored
+cells. The corner minimap keeps its own subscription.
 
-The reproducible case is: join, open the minimap, wait 750 ms, then immediately
-zoom all the way out. At both 1920x1080 and 3840x2160, the previous PR head
-`3dac22a` remained incomplete at the 8-second timeout. The revised client
-reported matching-resolution data with verified viewport coverage in about
-255 ms at 1080p; at 4K the coarse preview already covered the target view. That
-255 ms sample measured React readiness, not completed canvas drawing or the
-280 ms refinement fade. The repeated paint measurements below supersede it.
-The previous benchmark's LOD-only readiness check missed the original stall;
-the new test also verifies snapshot bounds.
+**Server.** Each explored chunk keeps its pixels for levels 2 to 6, about
+350 bytes. Above that, one pixel covers several chunks; its color is a running
+sum of theirs, updated in constant time per changed chunk. Unexplored chunks
+don't count towards it, so that thin trails stay visible at any zoom. Levels 0
+and 1 are rendered from cells. `GET /overview/{level}/{x}/{y}` returns a
+paletted PNG with an ETag, or 204 where nothing is explored. Encoded tiles stay
+in a 16 MiB LRU until one of their chunks changes. One tile is built at a time,
+and the world lock is released between groups of blocks.
 
-The revised minimap:
+**Live updates.** The client subscribes to the tile ranges on screen and gets
+changed blocks every 50 ms. Tiles and patches carry a revision: a tile older
+than its subscription may have missed a patch and is revalidated.
 
-- Requests bounded regions of the visible world at every zoom level. It does
-  not need a dense image spanning the whole world's bounding box.
-- Prefetches one small coarse preview, then requests current detail after a
-  short gesture debounce. Each detail image covers the zoom range of its LOD.
-  Nearby detail remains visible while newly exposed edges use the preview,
-  preventing repeated jumps back to a coarse full image.
-- Keeps one snapshot in flight and only the latest queued view. Request IDs
-  correlate responses; a missing response triggers reconnection after 10 seconds.
-  Connections retry automatically with backoff, including when an overview
-  response times out. Continuous patches do not restart the detail request timer.
-- Caps each requested image at 4 MiB indexed pixels and 4,096 pixels per side,
-  the overview image cache at 48 MiB including pinned previews, and the display
-  canvas at 8 million pixels / at most 2x device scale. Very large displays use
-  a coarser LOD to respect these limits. Active/fading canvases, transient decode
-  buffers, the display canvas, and browser overhead are additional memory.
-- Decompresses WebSocket messages and prepares overview bitmaps in a worker.
-  Transferred bitmaps are closed after copying to the cached canvas. Browsers
-  without workers or worker canvas support retain the bounded synchronous path.
-- Subscribes to one current detail region. Inactive cached regions are not
-  marked current by patches for a different subscription.
-- Admits two concurrent server snapshot builders. Regional assembly releases
-  the game-state lock every 32 chunks; mutations during assembly are delivered
-  in an ordered catch-up patch. Dropped overview messages close the connection
-  so the client can resynchronize.
+**Client.** Two adjacent levels are drawn on top of each other with weights that
+vary continuously with zoom, so there is no moment at which a level switches.
+Until a tile arrives, coarser ones stand in for it; it then fades in over
+160 ms. At most 8 requests run at once, nearest to the center first, and those
+that scrolled away are aborted. Averages are plain sRGB means because browsers
+scale images that way: with any other mean the brightness would shift between
+levels.
 
-A separate test puts a populated chunk at `(10000,10000)`, making all global
-images unavailable. Regional loading still completes at 1080p and 4K with
-250 ms added response delay, repeated zoom reversals, and patches every 40 ms.
-Client request concurrency remains one. Geometry checks cover screens through
-16K; they are not browser performance measurements at those sizes.
+Measured on a synthetic world of 69,329 chunks spanning about 75k × 284k cells,
+with server and headless Chromium sharing one cloud VM:
 
-A local network test used 100 spectator clients, three 4 MiB regional snapshots
-each, and a separate small seed-request probe. Both servers loaded the fresh
-world; the comparison baseline is `3dac22a`, which already contains the first
-round of world-memory fixes. All 300 snapshots completed in each run:
-
-| Measurement | Previous PR head | Revised minimap |
+| Measurement | Desktop, 1920×1080 | Phone, 390×844 at 3x |
 | --- | ---: | ---: |
-| Total snapshot test time | 1.80 s | 1.87 s |
-| Snapshot response p95 | 941 ms | 649 ms |
-| Independent seed-request median | 438 ms | 9.4 ms |
-| Independent seed-request maximum | 640 ms | 17.5 ms |
-| Peak sampled Go heap | 266 MiB | 291 MiB |
+| Mean color change per 1/5-level zoom step, of 255 | 0.45 | 0.89 |
+| Largest change above both neighbouring steps | 0.11 | 0.14 |
+| Frame interval while sweeping all levels, p50 / p95 | 16.7 / 20.7 ms | 16.7 / 24.8 ms |
+| Everything sharp after the sweep ends | 0.43 s | 0.44 s |
 
-The previous server used 400 MiB and the revised server 350 MiB as its Go soft
-memory limit. Heap samples are not RSS peaks; the probe is a responsiveness
-check, not successful-reveal throughput. The workload intentionally saturates
-snapshot loading and is not a player capacity estimate for Fly's shared CPU.
+| Server measurement | |
+| --- | ---: |
+| Build and encode a tile: sparse / dense / unexplored | 1.2 ms / 9.7 ms / 4 µs |
+| Refresh one changed chunk at all levels | 0.17 ms |
+| Overview memory | 24 MB of chunk pixels, up to 16 MiB of tiles |
+| 100 viewers sweeping all levels at once | 83,000 tiles in 4.3 s, p95 18 ms |
+| Median / slowest unrelated request meanwhile | 11 / 92 ms |
 
-The gradual zoom continuity tests at 1080p and 4K passed their visual limits: zero non-adjacent
-fallback frames, maximum luminance drift below 5, p95 drift below 1, and minimum
-scale-normalized SSIM above 0.65 (0.89 minimum in the final 4K run).
-Dropping the first snapshot deliberately also recovered at both screen sizes,
-about 10.2–10.4 seconds after the zoom gesture, without reloading the page. An
-earlier delayed 4K run recorded one 53 ms browser long task across page startup
-and interaction, and some frames around 50 ms. This does not promise
-perfect frame pacing on every device or unlimited capacity on a 512 MB machine.
-
-## Zoom-limit latency refinement
-
-When a zoom gesture reaches minimum zoom, request detail immediately instead of
-waiting for the 180 ms gesture debounce. Panning remains debounced. Further
-wheel input at a zoom limit leaves the view unchanged. Reuse a cached or in-flight preview that covers the opening view;
-background requests cannot displace queued visible detail. Read cached revisions
-when a queued request is actually sent, so a preceding response can satisfy it
-with an unchanged acknowledgement instead of another image.
-
-The cold benchmark now records three points from the last zoom gesture: the
-first canvas draw with complete viewport coverage (possibly a coarse preview),
-the first draw with target-resolution data, and the completed refinement fade.
-These are canvas command timings in headless Chromium, not physical display
-presentation or production network measurements. A complete viewport at the UI's
-minimum zoom does not mean downloading the entire world.
-
-Five fresh browser contexts per display used the same 19,529-chunk snapshot and
-waited 750 ms after opening the overlay before zooming directly to the limit.
-The baseline is `9717a32` with the same paint instrumentation; the server, memory
-limit, and 280 ms fade were unchanged. Median timings on the local M5 Max:
-
-| 1080p measurement | Previous PR head | Zoom-limit refinement |
-| --- | ---: | ---: |
-| First canvas draw covering the viewport | 3.9 ms | 6.2 ms |
-| First draw with target detail | 314 ms | 137 ms |
-| Refinement fade complete | 594 ms | 417 ms |
-| Overview requests from joining through zoom-out | 3–4 | 3 |
-
-The refined target-detail range was 109–157 ms. At 4K the memory budget selects
-LOD 4, matching the prefetched preview; both versions therefore drew the final
-zoomed-out view on the next frame (2–17 ms across these runs). This is cache
-reuse, not a faster cold download at higher resolution.
-
-Another three contexts per display zoomed immediately on overlay opening, with
-100 ms artificial delay on every overview response. The connection-time preview
-could still arrive before the gesture; this is not an empty-cache measurement
-from navigation. At 1080p, median target-detail drawing improved from 405 to
-269 ms and fade completion from 685 to 533 ms. Requests fell from three to two;
-indexed image data received fell from about 5.45 to 4.73 MiB. At 4K the refined
-runs received one 2.89 MiB preview plus an unchanged subscription acknowledgement.
-
-Final regression checks preserved the same continuity limits at both sizes.
-Panning away and back used two requests / 249 KiB of response data, with no long
-tasks in that measured interaction; reopening used a 48-byte acknowledgement.
-The harsher 250 ms delay / repeated reversal test still completed with one
-request in flight and caches below 48 MiB. It recorded browser long tasks of
-50–80 ms across startup and interaction. Cached return views used unchanged
-acknowledgements, but neither the request bounds nor local measurements promise
-zero long frames on all devices.
+Frame intervals come from headless Chromium without a GPU; they are neither
+physical display timings nor production network measurements.
 
 ## Reproduction and validation
 
@@ -225,20 +140,17 @@ localhost-only `PPROF_PORT` endpoint. Run `frontend/tests/probe-latency.mjs` wit
 `REPO` set to the repository path and `WSURL` explicitly set to the local server.
 That probe defaults to production if `WSURL` is omitted.
 
-Run `frontend/tests/benchmark-minimap.mjs` and
-`frontend/tests/benchmark-minimap-continuity.mjs` with `--url` pointing to the
-local server. Both launch headless Chromium. For the production stall and
-bounded request regression, use:
+The map's browser test needs a local server with a large world. Create one, or use
+a copy of a real snapshot:
 
 ```sh
-BASE_URL=http://localhost:18096 RUNS=5 ASSERT_READY=1 node frontend/tests/benchmark-minimap-cold.mjs
-BASE_URL=http://localhost:18096 OPEN_DELAY=0 RESPONSE_DELAY=100 RUNS=3 ASSERT_READY=1 node frontend/tests/benchmark-minimap-cold.mjs
-BASE_URL=http://localhost:18096 RESPONSE_DELAY=250 CHURN=1 PATCH_TRAFFIC=1 ASSERT_READY=1 node frontend/tests/benchmark-minimap-cold.mjs
-BASE_URL=http://localhost:18096 DROP_FIRST=1 ASSERT_READY=1 node frontend/tests/benchmark-minimap-cold.mjs
-WSURL=ws://localhost:18096/ws METRICS_URL=http://localhost:19097/metrics node frontend/tests/benchmark-overview-load.mjs
+IMS_SYNTHETIC_DATA_DIR=/tmp/world go test ./backend -run TestWriteSyntheticWorld -v
+MODE=development DATA_DIR=/tmp/world go run ./backend
+BASE_URL=http://localhost:8080 node frontend/tests/minimap-browser.mjs
 ```
 
-The new cold/load scripts require localhost. The final browser check covers
-rapid and slow zooming, panning, correct overview resolutions, payload limits,
-and return-to-view behavior. Perform a manual gameplay check with `make go-run`
-before merging.
+It checks that no zoom step stands out from its neighbours, that the zoom limit
+doesn't move the view, that space beyond the world is grey, and that patched
+tiles equal freshly fetched ones; the bots of development mode provide the
+changes. `SCREENSHOT_DIR` saves pictures, `VERBOSE=1` prints every zoom step.
+Perform a manual gameplay check with `make go-run` before merging.

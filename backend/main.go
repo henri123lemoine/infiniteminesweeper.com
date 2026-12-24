@@ -103,6 +103,7 @@ func main() {
 	http.HandleFunc("/hotspot", server.handleHotspot)
 	http.HandleFunc("/leaderboard", server.handleLeaderboardHTTP)
 	http.HandleFunc("/stats/", server.handleStatsPage)
+	http.HandleFunc("GET /overview/{level}/{x}/{y}", server.handleOverviewTile)
 	http.HandleFunc("/profile/update", server.handleProfileUpdate)
 	distFS, _ := fs.Sub(content, "dist")
 	staticFiles, err := loadStaticFiles(distFS)

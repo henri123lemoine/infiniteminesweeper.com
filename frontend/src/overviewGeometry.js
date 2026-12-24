@@ -1,77 +1,91 @@
-export const OVERVIEW_MIN_ZOOM = 0.125;
-export const OVERVIEW_MAX_PIXELS = 4 << 20;
-export const OVERVIEW_MAX_SIDE = 4096;
-const LEVELS = [64, 32, 16, 12, 8, 4, 2, 1];
+// The map is a pyramid of square tiles: a pixel at level L spans 2^L cells.
+export const TILE_SIZE = 256;
+export const MAX_LEVEL = 11;
+export const MIN_ZOOM = 2 ** -MAX_LEVEL;
+export const MAX_ZOOM = 8;
 
-function fitsOverviewLOD(lod, zoom, width, height) {
-  const columns = Math.ceil(width / zoom / 64) + 2;
-  const rows = Math.ceil(height / zoom / 64) + 2;
-  return (
-    columns * rows * lod * lod <= OVERVIEW_MAX_PIXELS &&
-    columns * lod <= OVERVIEW_MAX_SIDE &&
-    rows * lod <= OVERVIEW_MAX_SIDE
-  );
+const MAX_REGION_SIDE = 64;
+// Screens with more pixels than this use slightly coarser tiles.
+const DETAIL_PIXELS = 4 << 20;
+
+export function detailRatio(width, height, pixelRatio) {
+  return Math.min(pixelRatio, 2, Math.sqrt(DETAIL_PIXELS / (width * height)));
 }
 
-export function targetOverviewLOD(zoom, width = 0, height = 0) {
-  return (
-    LEVELS.find(
-      (lod) => lod <= 64 * zoom && fitsOverviewLOD(lod, zoom, width, height)
-    ) || 1
-  );
-}
-
-export function overviewRegionForView(
-  view,
-  width,
-  height,
-  lod,
-  marginRatio = 0.25
-) {
-  const left = Math.floor(view.x / 64);
-  const top = Math.floor(view.y / 64);
-  const right = Math.ceil((view.x + width / view.zoom) / 64);
-  const bottom = Math.ceil((view.y + height / view.zoom) / 64);
-  const columns = Math.max(1, right - left);
-  const rows = Math.max(1, bottom - top);
-  let marginX = Math.ceil(columns * marginRatio);
-  let marginY = Math.ceil(rows * marginRatio);
-  while (
-    ((columns + 2 * marginX) * (rows + 2 * marginY) * lod * lod >
-      OVERVIEW_MAX_PIXELS ||
-      (columns + 2 * marginX) * lod > OVERVIEW_MAX_SIDE ||
-      (rows + 2 * marginY) * lod > OVERVIEW_MAX_SIDE) &&
-    (marginX || marginY)
-  ) {
-    if (marginX && (!marginY || marginX * rows >= marginY * columns)) marginX--;
-    else marginY--;
-  }
+// Picks the two levels around a scale, in pixels per cell. `weight` is how much
+// of the finer one shows; it varies continuously, so levels never switch.
+export function levelsForScale(scale) {
+  const depth = Math.max(0, -Math.log2(scale));
+  const fine = Math.min(MAX_LEVEL, Math.floor(depth));
+  if (fine === MAX_LEVEL)
+    return { fine, coarse: fine, weight: 1, needsFine: true };
+  const t = Math.min(1, Math.max(0, (depth - fine - 0.2) / 0.4));
   return {
-    originX: left - marginX,
-    originY: top - marginY,
-    widthChunks: columns + marginX * 2,
-    heightChunks: rows + marginY * 2,
+    fine,
+    coarse: fine + 1,
+    weight: 1 - t * t * (3 - 2 * t),
+    needsFine: depth - fine < 0.8, // a head start for zooming in
   };
 }
 
-export function overviewPreviewForView(view, width, height) {
-  const preview = {
-    x: view.x + width / view.zoom / 2 - width / OVERVIEW_MIN_ZOOM / 2,
-    y: view.y + height / view.zoom / 2 - height / OVERVIEW_MIN_ZOOM / 2,
-    zoom: OVERVIEW_MIN_ZOOM,
+export function visibleRegion(level, view, width, height, margin = 0) {
+  const span = TILE_SIZE * 2 ** level;
+  const x = Math.floor(view.x / span) - margin;
+  const y = Math.floor(view.y / span) - margin;
+  const right = Math.ceil((view.x + width / view.zoom) / span) + margin;
+  const bottom = Math.ceil((view.y + height / view.zoom) / span) + margin;
+  return {
+    level,
+    x,
+    y,
+    width: Math.min(MAX_REGION_SIDE, Math.max(1, right - x)),
+    height: Math.min(MAX_REGION_SIDE, Math.max(1, bottom - y)),
   };
-  const lod = Math.min(4, targetOverviewLOD(preview.zoom, width, height));
-  return { lod, ...overviewRegionForView(preview, width, height, lod, 0.1) };
 }
 
-export function overviewRunwayZoom(lod, width, height, zoom) {
-  let lower = lod / 64,
-    upper = zoom;
-  if (fitsOverviewLOD(lod, lower, width, height)) return lower;
-  for (let i = 0; i < 16; i++) {
-    const middle = (lower + upper) / 2;
-    if (fitsOverviewLOD(lod, middle, width, height)) upper = middle;
-    else lower = middle;
-  }
-  return upper;
+export function regionContains(region, { level, x, y }) {
+  return (
+    level === region.level &&
+    x >= region.x &&
+    y >= region.y &&
+    x < region.x + region.width &&
+    y < region.y + region.height
+  );
+}
+
+function regionTiles({ level, x, y, width, height }) {
+  const middleX = x + (width - 1) / 2;
+  const middleY = y + (height - 1) / 2;
+  const distance = (tile) => Math.hypot(tile.x - middleX, tile.y - middleY);
+  return Array.from({ length: width * height }, (_, i) => ({
+    level,
+    x: x + (i % width),
+    y: y + Math.floor(i / width),
+  })).sort((a, b) => distance(a) - distance(b));
+}
+
+// `live` regions are the ones on screen; `backdrop` holds a few coarser tiles
+// that stand in for anything not loaded yet.
+export function planTiles(view, width, height, pixelRatio) {
+  const scale = view.zoom * detailRatio(width, height, pixelRatio);
+  const { fine, coarse, needsFine } = levelsForScale(scale);
+  const live = [visibleRegion(coarse, view, width, height, 1)];
+  if (needsFine && fine !== coarse)
+    live.push(visibleRegion(fine, view, width, height));
+  const backdrop = [];
+  for (let level = MAX_LEVEL; level > coarse; level -= 2)
+    backdrop.push(visibleRegion(level, view, width, height));
+  if (coarse < MAX_LEVEL && backdrop.at(-1).level !== coarse + 1)
+    backdrop.push(visibleRegion(coarse + 1, view, width, height));
+  return { live, backdrop };
+}
+
+export function planKey({ live, backdrop }) {
+  return [...live, ...backdrop]
+    .map((r) => `${r.level}:${r.x},${r.y},${r.width},${r.height}`)
+    .join(" ");
+}
+
+export function plannedTiles({ live, backdrop }) {
+  return [...backdrop, ...live].flatMap(regionTiles);
 }

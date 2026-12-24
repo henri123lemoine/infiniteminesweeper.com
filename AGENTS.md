@@ -73,7 +73,8 @@ This project is a real-time multiplayer infinite minesweeper game with a client-
 - `frontend/src/App.jsx` - Main entry point
 - `frontend/src/useGameState.js` - WebSocket client with optimistic updates
 - `frontend/src/CanvasRenderer.js` - High-performance rendering engine
-- `frontend/src/Minimap.jsx` - Minimap component. HUD or full-screen version
+- `frontend/src/Minimap.jsx` - Corner minimap
+- `frontend/src/OverviewMinimap.jsx` - Full-screen map
 - `proto/messages.proto` - Complete client-server protocol
 - `frontend/assets/sprites.yaml` - Sprite configuration
 

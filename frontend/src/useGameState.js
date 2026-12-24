@@ -13,9 +13,7 @@ import {
   ADJ_UNKNOWN,
   evictFarKeys,
 } from "./cellStore.js";
-import { OverviewRequests } from "./overviewRequests.js";
-import { OVERVIEW_MAX_PIXELS, OVERVIEW_MAX_SIDE } from "./overviewGeometry.js";
-import { OverviewCache, overviewRegionKey } from "./overviewCache.js";
+import { OverviewTiles } from "./overviewTiles.js";
 
 const log = __DEV__ ? console.log.bind(console) : () => {};
 
@@ -68,7 +66,8 @@ const flagColors = [
   0xff000000, // dark_gray / black
 ];
 for (let i = 0; i < 10; i++) minimapPalette[10 + i] = flagColors[i];
-const overviewLevels = [0, 96, 144, 192, 224, 255];
+// 20..235: averaged colors, matching backend/overview_palette.go
+const overviewLevels = [40, 110, 155, 185, 210, 235];
 for (let r = 0; r < overviewLevels.length; r++) {
   for (let g = 0; g < overviewLevels.length; g++) {
     for (let b = 0; b < overviewLevels.length; b++) {
@@ -217,9 +216,6 @@ export const useGameState = () => {
   const [scorePopups, setScorePopups] = useState([]);
   const [hintPopups, setHintPopups] = useState([]);
   const [tick, setTick] = useState(0);
-  const [overviewTick, setOverviewTick] = useState(0);
-  const [overviewConnectionGeneration, setOverviewConnectionGeneration] =
-    useState(0);
   const [updateError, setUpdateError] = useState("");
   const [joinError, setJoinError] = useState("");
   // Advancements: lifetime stats + unlock sets synced on join, toasts on unlock
@@ -239,168 +235,27 @@ export const useGameState = () => {
   const minimapAtlasPoolsRef = useRef(new Map());
   const minimapFullQueueRef = useRef({ batches: [], index: 0, changed: false });
   const minimapFullQueueRAFRef = useRef(null);
-  const overviewCacheRef = useRef(null);
-  if (!overviewCacheRef.current) overviewCacheRef.current = new OverviewCache();
-  const overviewRequestsRef = useRef(null);
+  const overviewTilesRef = useRef(null);
+  if (!overviewTilesRef.current)
+    overviewTilesRef.current = new OverviewTiles(
+      minimapPaletteRGBA,
+      (overviewSubscribe) => {
+        const socket = wsRef.current;
+        if (socket?.readyState === WebSocket.OPEN)
+          socket.send(encodeMsg({ overviewSubscribe }));
+      }
+    );
   const reconnectTimerRef = useRef(null);
   const reconnectAttemptRef = useRef(0);
   const connectionEnabledRef = useRef(false);
   const connectWebSocketRef = useRef(null);
   const decoderDisabledRef = useRef(false);
-  const overviewSubscriptionRef = useRef(null);
-  const overviewDiagnosticsRef = useRef({
-    requests: 0,
-    requestBytes: 0,
-    snapshots: 0,
-    patches: 0,
-    responseBytes: 0,
-    rawPixelBytes: 0,
-    prefetchStartedAt: 0,
-    prefetchReadyAt: 0,
-    requestLog: [],
-  });
   // Union of active subscriptions actually sent to the server
   const minimapActiveSubsRef = useRef(new Set());
   // Desired subscriptions per logical source (e.g. 'hud', 'overlay')
   const minimapDesiredBySourceRef = useRef(new Map()); // sourceKey -> Set("x,y")
   // Track current resolution preference to detect changes
   const currentResolutionRef = useRef(64);
-
-  const makeOverviewCanvas = useCallback((pixels, width, height, bitmap) => {
-    const canvas =
-      typeof OffscreenCanvas !== "undefined"
-        ? new OffscreenCanvas(width, height)
-        : document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d", { alpha: false });
-    if (bitmap) {
-      try {
-        ctx.drawImage(bitmap, 0, 0);
-      } finally {
-        bitmap.close();
-      }
-      return canvas;
-    }
-    const image = ctx.createImageData(width, height);
-    const rgba = new Uint32Array(image.data.buffer);
-    for (let i = 0; i < pixels.length; i++) {
-      rgba[i] = minimapPaletteRGBA[pixels[i]];
-    }
-    ctx.putImageData(image, 0, 0);
-    return canvas;
-  }, []);
-
-  const applyOverviewSnapshot = useCallback(
-    (data) => {
-      const lod = Number(data.lod) || 0;
-      const revision = Number(data.revision) || 0;
-      const query = {
-        lod,
-        global: Boolean(data.global),
-        originX: Number(data.originX) || 0,
-        originY: Number(data.originY) || 0,
-        widthChunks: Number(data.widthChunks) || 0,
-        heightChunks: Number(data.heightChunks) || 0,
-      };
-      overviewDiagnosticsRef.current.snapshots++;
-      const pending = overviewRequestsRef.current?.pending;
-      if (pending?.requestId === Number(data.requestId) && pending.subscribe) {
-        overviewSubscriptionRef.current = overviewRegionKey(query);
-      }
-      if (lod <= 4 && !overviewDiagnosticsRef.current.prefetchReadyAt) {
-        overviewDiagnosticsRef.current.prefetchReadyAt = performance.now();
-      }
-
-      if (data.unchanged) {
-        const cached = overviewCacheRef.current.findExact(query);
-        if (cached) cached.revision = revision;
-        overviewRequestsRef.current?.complete(Number(data.requestId));
-        setOverviewTick((value) => value + 1);
-        return;
-      }
-
-      const pixels = b64ToU8(data.pixels);
-      const pixelBytes = data.pixelByteLength ?? pixels.byteLength;
-      const width = query.widthChunks * lod;
-      const height = query.heightChunks * lod;
-      if (
-        !lod ||
-        !width ||
-        !height ||
-        pixelBytes !== width * height ||
-        pixelBytes > OVERVIEW_MAX_PIXELS ||
-        width > OVERVIEW_MAX_SIDE ||
-        height > OVERVIEW_MAX_SIDE
-      ) {
-        data.bitmap?.close();
-        overviewRequestsRef.current?.complete(Number(data.requestId));
-        return;
-      }
-      overviewDiagnosticsRef.current.rawPixelBytes += pixelBytes;
-      overviewCacheRef.current.put({
-        ...query,
-        revision,
-        pinned: lod <= 4,
-        canvasByteLength: pixelBytes * 4,
-        canvas: makeOverviewCanvas(pixels, width, height, data.bitmap),
-      });
-      overviewRequestsRef.current?.complete(Number(data.requestId));
-      setOverviewTick((value) => value + 1);
-    },
-    [makeOverviewCanvas]
-  );
-
-  const applyOverviewPatch = useCallback((data) => {
-    const lod = Number(data.lod) || 0;
-    const revision = Number(data.revision) || 0;
-    const tiles = data.tiles || [];
-    overviewDiagnosticsRef.current.patches++;
-    overviewDiagnosticsRef.current.rawPixelBytes += tiles.reduce(
-      (sum, tile) => sum + b64ToU8(tile.data).byteLength,
-      0
-    );
-
-    const subscribed = overviewCacheRef.current.records.get(
-      overviewSubscriptionRef.current
-    );
-    for (const record of subscribed?.lod === lod ? [subscribed] : []) {
-      if (revision <= record.revision) continue;
-      let complete = true;
-      let changed = false;
-      const ctx = record.canvas.getContext("2d", { alpha: false });
-      for (const update of tiles) {
-        const chunkX = Number(update.tile?.x) || 0;
-        const chunkY = Number(update.tile?.y) || 0;
-        const localX = chunkX - record.originX;
-        const localY = chunkY - record.originY;
-        if (
-          localX < 0 ||
-          localY < 0 ||
-          localX >= record.widthChunks ||
-          localY >= record.heightChunks
-        ) {
-          complete = false;
-          continue;
-        }
-        const pixels = b64ToU8(update.data);
-        if (pixels.length !== lod * lod) {
-          complete = false;
-          continue;
-        }
-        const image = ctx.createImageData(lod, lod);
-        const rgba = new Uint32Array(image.data.buffer);
-        for (let i = 0; i < pixels.length; i++) {
-          rgba[i] = minimapPaletteRGBA[pixels[i]];
-        }
-        ctx.putImageData(image, localX * lod, localY * lod);
-        changed = true;
-      }
-      if (complete) record.revision = revision;
-      if (changed) record.lastUsed = performance.now();
-    }
-    setOverviewTick((value) => value + 1);
-  }, []);
 
   const bumpMinimapRevision = useCallback(() => {
     const tiles = minimapTilesRef.current;
@@ -1352,7 +1207,6 @@ export const useGameState = () => {
             type: "module",
           })
         : null;
-    decoder?.postMessage({ palette: minimapPaletteRGBA });
     websocket.binaryType = "arraybuffer";
     let didJoinAck = false;
 
@@ -1375,9 +1229,7 @@ export const useGameState = () => {
         minimapFullQueueRAFRef.current = null;
       }
       minimapFullQueueRef.current = { batches: [], index: 0, changed: false };
-      overviewRequestsRef.current?.reset();
-      overviewSubscriptionRef.current = null;
-      setOverviewConnectionGeneration((value) => value + 1);
+      overviewTilesRef.current.onConnected();
       // Reconcile any desired minimap subscriptions accumulated before open
       const resubscribeAll = () => {
         try {
@@ -1442,8 +1294,6 @@ export const useGameState = () => {
       try {
         minimapActiveSubsRef.current.clear();
       } catch {}
-      overviewRequestsRef.current?.reset();
-      overviewSubscriptionRef.current = null;
       optimisticActions.current.clear();
       revealedCellsRef.current.clear();
       flaggedCellsRef.current.clear();
@@ -1467,16 +1317,10 @@ export const useGameState = () => {
     };
 
     const handleMessage = (event) => {
-      const msg = event.data.snapshot
-        ? { overviewSnapshot: event.data.snapshot }
-        : decodeMsg(event.data.bytes || event.data, Boolean(event.data.bytes));
+      const inflated = event.data instanceof Uint8Array;
+      const msg = decodeMsg(event.data, inflated);
       const type = activeKey(msg);
       const data = msg[type];
-
-      if (type === "overviewSnapshot" || type === "overviewPatch") {
-        overviewDiagnosticsRef.current.responseBytes +=
-          event.data.wireBytes ?? event.data.byteLength;
-      }
 
       if (type === "banned") {
         bannedClient = true;
@@ -1589,10 +1433,17 @@ export const useGameState = () => {
         enqueueMinimapFullTiles([data], true);
       } else if (type === "minimapFullTileBatch") {
         enqueueMinimapFullTiles(data.tiles || [], data.finalBatch);
-      } else if (type === "overviewSnapshot") {
-        applyOverviewSnapshot(data);
+      } else if (type === "overviewSubscribed") {
+        overviewTilesRef.current.onSubscribed({
+          id: data.id,
+          revision: Number(data.revision),
+        });
       } else if (type === "overviewPatch") {
-        applyOverviewPatch(data);
+        overviewTilesRef.current.onPatch({
+          level: data.level,
+          revision: Number(data.revision),
+          blocks: data.blocks,
+        });
       } else if (type === "minimapTileDelta") {
         const tr = data.tile || {};
         const key = `${tr.x},${tr.y}`;
@@ -1939,11 +1790,7 @@ export const useGameState = () => {
 
     if (decoder) {
       decoder.onmessage = (event) => {
-        if (wsRef.current !== websocket) {
-          event.data.snapshot?.bitmap?.close();
-          return;
-        }
-        handleMessage(event);
+        if (wsRef.current === websocket) handleMessage(event);
       };
       decoder.onerror = (event) => {
         console.error("WebSocket decoder failed", event.message);
@@ -1969,8 +1816,6 @@ export const useGameState = () => {
     enqueueMinimapFullTiles,
     releaseMinimapCanvas,
     bumpMinimapRevision,
-    applyOverviewSnapshot,
-    applyOverviewPatch,
   ]);
 
   connectWebSocketRef.current = connectWebSocket;
@@ -2031,69 +1876,6 @@ export const useGameState = () => {
     }
   }, [ws]);
 
-  if (!overviewRequestsRef.current)
-    overviewRequestsRef.current = new OverviewRequests(
-      (request) => {
-        const socket = wsRef.current;
-        if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-        const lod = Number(request.lod) || 0;
-        const pixels = request.widthChunks * request.heightChunks * lod * lod;
-        if (
-          !Number.isSafeInteger(pixels) ||
-          pixels <= 0 ||
-          pixels > OVERVIEW_MAX_PIXELS ||
-          request.widthChunks * lod > OVERVIEW_MAX_SIDE ||
-          request.heightChunks * lod > OVERVIEW_MAX_SIDE
-        )
-          return false;
-        if (lod <= 4 && !request.subscribe) {
-          overviewDiagnosticsRef.current.prefetchStartedAt = performance.now();
-        }
-        const cached = overviewCacheRef.current.findExact(request);
-        const bytes = encodeMsg({
-          overviewRequest: { ...request, knownRevision: cached?.revision || 0 },
-        });
-        socket.send(bytes);
-        overviewDiagnosticsRef.current.requests++;
-        overviewDiagnosticsRef.current.requestBytes += bytes.byteLength;
-        overviewDiagnosticsRef.current.requestLog.push({
-          at: performance.now(),
-          lod,
-          global: Boolean(request.global),
-          subscribe: Boolean(request.subscribe),
-          widthChunks: request.widthChunks || 0,
-          heightChunks: request.heightChunks || 0,
-        });
-        if (overviewDiagnosticsRef.current.requestLog.length > 50) {
-          overviewDiagnosticsRef.current.requestLog.shift();
-        }
-        return true;
-      },
-      () => wsRef.current?.close()
-    );
-
-  const requestOverview = useCallback(
-    (request) => overviewRequestsRef.current.request(request),
-    []
-  );
-
-  const releaseOverview = useCallback(() => {
-    overviewRequestsRef.current?.release();
-    overviewSubscriptionRef.current = null;
-    const socket = wsRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
-    socket.send(encodeMsg({ overviewRelease: {} }));
-  }, []);
-  if (
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).has("benchmark")
-  ) {
-    window.__overviewPrefetchBenchmark = {
-      network: { ...overviewDiagnosticsRef.current },
-      cache: overviewCacheRef.current.stats(),
-    };
-  }
-
   // Handle page visibility changes for mobile reconnection
   const handleVisibilityChange = useCallback(() => {
     if (document.visibilityState === "visible") {
@@ -2127,8 +1909,6 @@ export const useGameState = () => {
     scorePopups,
     hintPopups,
     tick,
-    overviewTick,
-    overviewConnectionGeneration,
     setTick,
     seedCache,
     revealedCellsRef,
@@ -2158,10 +1938,7 @@ export const useGameState = () => {
     handleVisibilityChange,
     // Minimap streaming
     minimapTilesRef,
-    overviewCacheRef,
-    overviewDiagnosticsRef,
-    requestOverview,
-    releaseOverview,
+    overviewTiles: overviewTilesRef.current,
     updateMinimapSubscriptions: useCallback(
       (
         centerWorldX,

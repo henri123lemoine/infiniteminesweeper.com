@@ -14,6 +14,7 @@ export default defineConfig(({ mode }) => ({
     proxy: {
       '/ws': { target: 'http://localhost:8080', ws: true },
       '/spectate': { target: 'http://localhost:8080', ws: true },
+      '/overview': { target: 'http://localhost:8080' },
     },
   },
   define: {

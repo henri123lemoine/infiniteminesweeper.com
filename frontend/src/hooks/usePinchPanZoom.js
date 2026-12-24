@@ -78,7 +78,12 @@ export function usePinchPanZoom({
       const zoomFactor = Math.exp(-e.deltaY * 0.0007);
       const anchor = getPointToWorld(e.clientX, e.clientY);
 
-      onZoom && onZoom(zoomFactor, anchor, { x: mouseX, y: mouseY });
+      onZoom &&
+        onZoom(zoomFactor, anchor, {
+          x: mouseX,
+          y: mouseY,
+          pinch: e.ctrlKey, // how trackpad pinches are reported
+        });
     },
     [getPointToWorld, onZoom, onInteraction]
   );
@@ -206,8 +211,9 @@ export function usePinchPanZoom({
       const dx = touches[1].x - touches[0].x;
       const dy = touches[1].y - touches[0].y;
       const distance = Math.sqrt(dx * dx + dy * dy);
-      const midX = (touches[0].x + touches[1].x) / 2;
-      const midY = (touches[0].y + touches[1].y) / 2;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const midX = (touches[0].x + touches[1].x) / 2 - rect.left;
+      const midY = (touches[0].y + touches[1].y) / 2 - rect.top;
 
       const current = getPointToWorld(0, 0);
       touchStateRef.current = {
@@ -240,8 +246,9 @@ export function usePinchPanZoom({
       const dx = touches[1].x - touches[0].x;
       const dy = touches[1].y - touches[0].y;
       const distance = Math.sqrt(dx * dx + dy * dy);
-      const midX = (touches[0].x + touches[1].x) / 2;
-      const midY = (touches[0].y + touches[1].y) / 2;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const midX = (touches[0].x + touches[1].x) / 2 - rect.left;
+      const midY = (touches[0].y + touches[1].y) / 2 - rect.top;
 
       const {
         initialDistance,
@@ -294,6 +301,8 @@ export function usePinchPanZoom({
           isDragging: false,
           startX: remainingTouch.clientX,
           startY: remainingTouch.clientY,
+          lastX: remainingTouch.clientX,
+          lastY: remainingTouch.clientY,
           viewStartX: current.viewX || 0,
           viewStartY: current.viewY || 0,
         };
