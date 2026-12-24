@@ -460,6 +460,19 @@ body {
   list-style: none;
 }
 
+.popup-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.popup-layer > * {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
 .score-popup {
   position: absolute;
   color: gold;

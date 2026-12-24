@@ -98,6 +98,10 @@ export class FlagStore {
 
   set(worldKey, flagID) {
     const [chunkKey, cell] = this._loc(worldKey);
+    return this.setCell(chunkKey, cell, flagID);
+  }
+
+  setCell(chunkKey, cell, flagID) {
     let flags = this.chunks.get(chunkKey);
     if (!flags) {
       flags = new Map();

@@ -27,12 +27,16 @@ React SPA with WebSocket game client, canvas rendering, and optimistic state upd
 - Dynamic chunk subscriptions based on viewport
 - Commands: Reveal, Flag, Join | Events: ChunkUpdate, ScoreUpdate
 
-**CanvasRenderer.js** - High-performance rendering engine
+**BoardRenderer.js** - WebGL rendering of the board
 
-- Canvas-based rendering with viewport management
-- Renders only visible 64×64 chunks
-- Coordinate transforms: world ↔ chunk ↔ screen
-- Spritesheet-based rendering using generated assets (see `assets/sprites.yaml`)
+- One texel per cell in a texture that wraps around; a shader looks up the cells under each pixel
+- `CanvasRenderer.js` has the same `render` interface and stands in without WebGL
+- `cellArt.js`: how cells and numbers look; sprites come from the generated spritesheet (see `assets/sprites.yaml`)
+- See `docs/PERFORMANCE.md` for the design
+
+**camera.js** - Position and zoom of the board, eased per frame. `App.jsx` draws from it directly; React state follows about every 100 ms, so never render the board from state
+
+**mines.js** - Mine maps and adjacency for whole chunks
 
 **Minimap.jsx** - Corner minimap during gameplay
 

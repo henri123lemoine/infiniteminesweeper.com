@@ -119,6 +119,38 @@ with server and headless Chromium sharing one cloud VM:
 Frame intervals come from headless Chromium without a GPU; they are neither
 physical display timings nor production network measurements.
 
+## Board
+
+**Rendering.** The GPU holds one texel per cell in a wrapping texture, usually
+2048×2048, and a shader looks up the cells under each pixel. A frame costs the
+same at any zoom. Cell faces, numbers and flags have mipmaps, and pixels on a
+cell border blend both cells, so shrinking them neither shimmers nor switches
+between levels of detail. Changed chunks are uploaded within 4 ms per frame.
+
+**Camera.** Wheel and keyboard set a goal that the camera eases towards with a
+70 ms time constant. Frames draw straight from the camera; React state,
+subscriptions and session storage follow every 100 ms.
+
+**Loading.** Chunks that arrive together are applied within 4 ms per frame,
+nearest to the center first. A chunk's mines are hashed in 32-bit halves, which
+takes a third of the time of BigInt. Until a chunk is there, level 2 of the
+map's tiles stands in for it and then cross-fades.
+
+Both builds on the same Mac (120 Hz, headless Chromium with GPU, 80 ms round trip
+to the server, copy of the real world); the phone case throttles the CPU 4×.
+Main-thread time per frame, then the p99 / longest frame interval:
+
+| Movement | Canvas 2D | WebGL |
+| --- | ---: | ---: |
+| Desktop, first zoom out | 2.5 ms, 17.4 / 33.3 ms | 0.6 ms, 9.3 / 9.4 ms |
+| Desktop, pan zoomed out | 3.7 ms, 15.7 / 17.3 ms | 1.6 ms, 9.3 / 9.4 ms |
+| Phone, first zoom out | 3.9 ms, 33.3 / 41.7 ms | 0.9 ms, 9.3 / 9.4 ms |
+| Phone, zoom in and out | 4.6 ms, 16.8 / 25.0 ms | 1.1 ms, 9.3 / 9.4 ms |
+| Phone, pan zoomed out | 5.3 ms, 17.3 / 17.5 ms | 2.4 ms, 9.3 / 9.4 ms |
+
+`BASE_URL=http://localhost:8080 node frontend/tests/board-browser.mjs` repeats
+the measurement.
+
 ## Reproduction and validation
 
 Use a disposable copy of the snapshot for server runs; startup, gameplay, and

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef } from "react";
 import { usePinchPanZoom } from "./hooks/usePinchPanZoom.js";
+import { easePlayers } from "./camera.js";
 import { getHexForFlag } from "./sprites/index.js";
 import {
   TILE_SIZE,
@@ -15,7 +16,6 @@ import {
 const UNEXPLORED = "#c0c0c0";
 const TILE_FADE_MS = 160;
 const ZOOM_EASE_MS = 70;
-const PLAYER_EASE_MS = 600;
 const MAX_CANVAS_PIXELS = 9 << 20;
 const MIN_MARKER_PX = 8;
 const exposeState =
@@ -220,13 +220,11 @@ export default function OverviewMinimap({
       );
 
       const radius = Math.max(2, Math.min(8, 2 * view.zoom));
-      const playerEase = 1 - Math.exp(-elapsed / PLAYER_EASE_MS);
       ctx.globalAlpha = 0.85;
-      for (const player of activePlayersRef?.current?.values() ?? []) {
+      easePlayers(activePlayersRef.current, now);
+      for (const player of activePlayersRef.current.values()) {
         const dx = player.targetX - player.x;
         const dy = player.targetY - player.y;
-        player.x += dx * playerEase;
-        player.y += dy * playerEase;
         const x = (player.x - view.x) * view.zoom;
         const y = (player.y - view.y) * view.zoom;
         if (x < -radius || y < -radius || x > width + radius) continue;

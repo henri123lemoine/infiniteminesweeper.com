@@ -72,7 +72,8 @@ This project is a real-time multiplayer infinite minesweeper game with a client-
 - `backend/persistence.go` - WAL to S3/disk with periodic snapshots
 - `frontend/src/App.jsx` - Main entry point
 - `frontend/src/useGameState.js` - WebSocket client with optimistic updates
-- `frontend/src/CanvasRenderer.js` - High-performance rendering engine
+- `frontend/src/BoardRenderer.js` - WebGL board rendering; `CanvasRenderer.js` is the fallback without WebGL
+- `frontend/src/camera.js` - Position and zoom of the board, with easing
 - `frontend/src/Minimap.jsx` - Corner minimap
 - `frontend/src/OverviewMinimap.jsx` - Full-screen map
 - `proto/messages.proto` - Complete client-server protocol
@@ -132,10 +133,14 @@ Note that non-git-tracked files are not included in this tree. Some examples are
 │   ├── public  # copied as-is to the site root: icons, robots.txt, sitemap.xml, how-to-play/
 │   ├── src
 │   │   ├── App.jsx
+│   │   ├── BoardRenderer.js
 │   │   ├── CanvasRenderer.js
 │   │   ├── FlagSelector.jsx
 │   │   ├── Minimap.jsx
+│   │   ├── camera.js
+│   │   ├── cellArt.js
 │   │   ├── main.jsx
+│   │   ├── mines.js
 │   │   ├── styles.css
 │   │   └── useGameState.js
 │   ├── tests

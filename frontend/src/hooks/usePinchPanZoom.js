@@ -106,6 +106,7 @@ export function usePinchPanZoom({
       }
 
       if (e.pointerType === "mouse" && e.button !== 0) return;
+      clearDragTimeout();
 
       const current = getPointToWorld(0, 0);
       dragStateRef.current = {
@@ -136,7 +137,7 @@ export function usePinchPanZoom({
 
       e.currentTarget.setPointerCapture(e.pointerId);
     },
-    [getPointToWorld, onLongPress, dragDelayMs]
+    [getPointToWorld, onLongPress, dragDelayMs, clearDragTimeout]
   );
 
   const onPointerMove = useCallback(
@@ -298,7 +299,7 @@ export function usePinchPanZoom({
         const current = getPointToWorld(0, 0);
 
         dragStateRef.current = {
-          isDragging: false,
+          isDragging: true, // lifting the last finger of a pinch is no tap
           startX: remainingTouch.clientX,
           startY: remainingTouch.clientY,
           lastX: remainingTouch.clientX,

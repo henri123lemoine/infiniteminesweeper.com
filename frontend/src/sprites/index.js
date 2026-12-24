@@ -58,6 +58,21 @@ export const drawSprite = (ctx, spriteID, dx, dy, dw, dh) => {
   }
 };
 
+// Every sprite once, in the order of `spriteIndex`.
+const spriteFrames = Object.keys(idToKey).map((id) => frames[id].frame);
+const indexOfId = new Map(Object.keys(idToKey).map((id, i) => [Number(id), i]));
+export const spriteIndex = (spriteID) =>
+  indexOfId.get(spriteID) ??
+  indexOfId.get(
+    frames[
+      typeof spriteID === "string"
+        ? spriteID
+        : frameKeys[spriteID % frameKeys.length]
+    ].id
+  );
+export const getSpriteSheet = () =>
+  ready ? { image: sheetImg, frames: spriteFrames } : null;
+
 // Utilities
 export const getFlagIds = () => flagIds;
 export const getFlagIdsSortedByCost = () => flagIdsSortedByCost;
